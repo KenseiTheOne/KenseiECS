@@ -20,6 +20,11 @@ namespace KenseiStand.Generator {
         public const string G01 = "global::StandShared.G0, global::StandShared.G1", G23 = "global::StandShared.G2, global::StandShared.G3";
         /// <summary> A group of four component types (World.Group&lt;T1, T2, T3, T4&gt;). </summary>
         public const string G4x = "global::StandShared.G7, global::StandShared.G8, global::StandShared.G9, global::StandShared.G10";
+        /// <summary>
+        /// Component types the program declares in a file that joins the compilation only after the generator ran, like the
+        /// output of another source generator: the generator sees them unresolved (ProgramModel.LateTypes).
+        /// </summary>
+        public const string Late0 = ProgramModel.LateNs + "L0", Late1 = ProgramModel.LateNs + "L1";
 
         public static FieldModel Pool(string name, string comp = C0, string access = "private") =>
             new() { Name = name, Kind = FieldKind.Pool, Type = comp, Access = access };
@@ -259,6 +264,27 @@ namespace KenseiStand.Generator {
                 Mk.Hand("K2", "Middle", InitKind.PublicOverride).With(c => { c.BaseId = "K1"; c.Hook = HookKind.Virtual; }),
                 Sys("K3", "Derived", Mk.Pool("_b", Mk.C1)).With(c => c.BaseId = "K2")), "K3");
 
+            // Found by the stand on 2.4.0: over a generated base whose own Init calls no base (its base is not a system, or
+            // has an abstract Init) nothing calls the hook, so the derived class's generated Init must call the override.
+            foreach (var mode in new[] { "same", "lib" }) {
+                // "lib": the base and the generated middle in another assembly, the middle known there by its protected field.
+                var asm = mode == "lib" ? Asm.Lib : Asm.Main;
+                string where = mode == "lib" ? " (base and middle in Lib)" : "";
+                string tail = mode == "lib" ? "/lib" : "";
+                yield return S("F-hook-override-over-generated-nonsystem" + tail, "hooks", "non-system base whose `public void Init` calls a virtual OnInit hook, generated middle, generated leaf that overrides the hook" + where, Mk.Prog("",
+                    Mk.Hand("K1", "Helper", InitKind.PublicNonVirtual).With(c => c.Hook = HookKind.Virtual).At(asm),
+                    Sys("K2", "Middle", Mk.Pool("_a", Mk.C0, "protected")).With(c => { c.BaseId = "K1"; c.OnInit = false; }).At(asm),
+                    Sys("K3", "Derived", Mk.Pool("_b", Mk.C1)).With(c => { c.BaseId = "K2"; c.Hook = HookKind.Override; c.OnInit = false; })), "K3");
+                yield return S("F-hook-override-over-generated-abstract" + tail, "hooks", "abstract base : IInitSystem with `public abstract void Init` and a virtual OnInit hook, generated middle, generated leaf that overrides the hook" + where, Mk.Prog("",
+                    Mk.Hand("K1", "SystemBase", InitKind.PublicAbstract, true).With(c => { c.Abstract = true; c.Hook = HookKind.Virtual; }).At(asm),
+                    Sys("K2", "Middle", Mk.Pool("_a", Mk.C0, "protected")).With(c => { c.BaseId = "K1"; c.OnInit = false; }).At(asm),
+                    Sys("K3", "Derived", Mk.Pool("_b", Mk.C1)).With(c => { c.BaseId = "K2"; c.Hook = HookKind.Override; c.OnInit = false; })), "K3");
+            }
+            yield return S("F-hook-override-over-generated-chained", "hooks", "control: hand-written base whose virtual Init calls a virtual OnInit hook, generated middle, generated leaf that overrides the hook (the base Init calls it, once)", Mk.Prog("",
+                Mk.Hand("K1", "SystemBase", InitKind.PublicVirtual, true).With(c => c.Hook = HookKind.Virtual),
+                Sys("K2", "Middle", Mk.Pool("_a", Mk.C0, "protected")).With(c => { c.BaseId = "K1"; c.OnInit = false; }),
+                Sys("K3", "Derived", Mk.Pool("_b", Mk.C1)).With(c => { c.BaseId = "K2"; c.Hook = HookKind.Override; c.OnInit = false; })), "K3");
+
             // An Init overload above the chained Init: C# binds the generated base.Init to the most derived
             // applicable declaration, and an override is not one.
             yield return S("F-capture-above-hand-override", "overloads", "hand-written root `public virtual void Init`, middle `Init(World, params SharedData[])`, hand-written `public override void Init` with base.Init, generated leaf", Mk.Prog("",
@@ -361,6 +387,25 @@ namespace KenseiStand.Generator {
                 Sys("K1", "Shadow", Mk.Pool("world"), Mk.Shr("shared"))));
             yield return S("F-static-field", "fields", "a static [Pool] field (ignored) next to an instance one", Mk.Prog("",
                 Sys("K1", "WithStatic", Mk.Pool("_a"), Mk.Pool("_s", Mk.C1).With(f => f.Static = true))));
+            // Marked members the generated Init leaves out (2.5.0: warnings KECS014, KECS015, KECS016; up to 2.4.0 silent, and
+            // [field: Pool] next to an injected field broke the generated code).
+            yield return S("F-static-only", "fields", "a class whose only marked fields are static ([Pool] and [Shared]): no Init (2.5.0: KECS014 also without another injected field)", Mk.Prog("",
+                Sys("K1", "OnlyStatic", Mk.Pool("_s").With(f => f.Static = true), Mk.Shr("_c").With(f => f.Static = true)).With(c => c.OnInit = false)), "K1");
+            yield return S("F-field-target-only", "fields", "[field: Pool] on an auto-property, no other marked field: no Init (2.5.0: KECS015)", Mk.Prog("",
+                Sys("K1", "PropertyOnly", Mk.Pool("Positions").With(f => { f.Property = true; f.Access = "public"; })).With(c => c.OnInit = false)), "K1");
+            yield return S("F-field-target-next", "fields", "[field: Pool] on an auto-property next to an injected field (2.5.0: KECS015, the field is injected)", Mk.Prog("",
+                Sys("K1", "PropertyNext", Mk.Pool("_a"), Mk.Pool("Velocities", Mk.C1).With(f => { f.Property = true; f.Access = "public"; }))));
+            yield return S("F-two-kinds", "fields", "two kinds of attribute on one field: [Pool] [Shared], [Inc(...)] [Pool], [Group] [Shared] (the first applies; 2.5.0: KECS016)", Mk.Prog("",
+                Sys("K1", "TwoKinds", Mk.Pool("_p").With(f => f.Also = FieldKind.Shared), Mk.Filt("_f", new[] { Mk.C2 }).With(f => f.Also = FieldKind.Pool),
+                    Mk.Grp("_g").With(f => f.Also = FieldKind.Shared))));
+            // 2.5.0: [field: Pool] on a field-like event is reported too (KECS015); up to 2.4.0 nothing was said.
+            yield return S("F-field-target-event", "fields", "[field: Pool] on a field-like event, no other marked field: no Init (2.5.0: KECS015)", Mk.Prog("",
+                Sys("K1", "EventOnly", Mk.Pool("Changed").With(f => { f.Event = true; f.Access = "public"; })).With(c => c.OnInit = false)), "K1");
+            yield return S("F-field-target-event-next", "fields", "[field: Shared] on a field-like event next to an injected field (2.5.0: KECS015, the field is injected)", Mk.Prog("",
+                Sys("K1", "EventNext", Mk.Pool("_a"), Mk.Shr("Changed").With(f => { f.Event = true; f.Access = "public"; }))));
+            // The generated partial OnInit in a class named OnInit would be CS0542 (2.4.0 and older); 2.5.0 leaves the hook out.
+            yield return S("F-class-named-oninit", "fields", "a system class named OnInit (no hook)", Mk.Prog("",
+                Sys("K1", "OnInit").With(c => c.OnInit = false)));
             yield return S("F-field-access", "fields", "public, protected, internal and private protected fields", Mk.Prog("",
                 Sys("K1", "Access", Mk.Pool("_a", Mk.C0, "public"), Mk.Pool("_b", Mk.C1, "protected"), Mk.Pool("_c", Mk.C2, "internal"), Mk.Pool("_d", Mk.C3, "private protected"))));
             yield return S("F-filters", "fields", "filters: Inc only, Inc+Exc, Inc+Any, Any only, Inc+Exc+Any", Mk.Prog("",
@@ -421,6 +466,45 @@ namespace KenseiStand.Generator {
                 Sys("K1", "RootSystem", Mk.Pool("_a", Mk.C0, "protected")), Mk.Hand("K2", "Mid", InitKind.PublicOverride).With(c => c.BaseId = "K1"),
                 Sys("K3", "Leaf", Mk.Pool("_l", Mk.C1)).With(c => c.BaseId = "K2")), "K3");
 
+            // Found by the stand on 2.4.0: hand-written overrides between generated classes. The compilation the generator
+            // sees has no generated Init yet, so an override of one is bound to nothing or to an Init above the generated class.
+            foreach (bool calls in new[] { false, true }) {
+                yield return S("F-hand-two-overrides-generated-below" + (calls ? "-call" : ""), "hand-written leaves",
+                    "generated base, two hand-written overrides in a row, generated leaf" + (calls ? " whose OnInit calls base.Init (KECS012)" : ""), Mk.Prog("",
+                    Sys("K1", "RootSystem", Mk.Pool("_a", Mk.C0, "protected")), Mk.Hand("K2", "First", InitKind.PublicOverride).With(c => c.BaseId = "K1"),
+                    Mk.Hand("K3", "Second", InitKind.PublicOverride).With(c => c.BaseId = "K2"),
+                    Sys("K4", "Leaf", Mk.Pool("_l", Mk.C1)).With(c => { c.BaseId = "K3"; c.OnInitCallsBase = calls; })), "K4");
+            }
+            yield return S("F-hand-override-over-layout21-generated", "hand-written leaves", "base with an explicit IInitSystem.Init and a public virtual Init, generated middle in the 2.1 layout (lists IInitSystem), hand-written override, generated leaf", Mk.Prog("",
+                Mk.Hand("K1", "SystemBase", InitKind.ExplicitThenVirtual, true),
+                Sys("K2", "Middle", Mk.Pool("_a", Mk.C0, "protected")).With(c => { c.BaseId = "K1"; c.ListsInit = true; }),
+                Mk.Hand("K3", "Between", InitKind.PublicOverride).With(c => c.BaseId = "K2"),
+                Sys("K4", "Leaf", Mk.Pool("_l", Mk.C1)).With(c => c.BaseId = "K3")), "K4");
+            // A listing class over a hand-written override of an Init the runner does not reach. No injected fields above
+            // that Init: chained (2.5.0 says so; up to 2.4.0 the documents describe the 2.1 layout, GN2). Injected fields
+            // above it (it hides the Init of a generated base): the 2.1 layout, KECS006 without the base.Init call (2.5.0;
+            // 2.4.0 chained it without a word and the fields stayed null).
+            foreach (bool calls in new[] { false, true }) {
+                string tail = calls ? "call" : "nocall";
+                yield return S("F-list-over-override-of-hidden-virtual/" + tail, "hand-written leaves",
+                    $"root with an explicit IInitSystem.Init, middle adds `public virtual void Init`, hand-written override, generated leaf that lists IInitSystem, OnInit {(calls ? "calls" : "does not call")} base.Init", Mk.Prog("",
+                    Mk.Hand("K1", "SystemRoot", InitKind.Explicit, true), Mk.Hand("K2", "Hidden", InitKind.PublicVirtual).With(c => c.BaseId = "K1"),
+                    Mk.Hand("K3", "Between", InitKind.PublicOverride).With(c => c.BaseId = "K2"),
+                    Sys("K4", "Leaf", Mk.Pool("_l", Mk.C1)).With(c => { c.BaseId = "K3"; c.ListsInit = true; c.OnInitCallsBase = calls; })), "K4");
+                yield return S("F-list-over-override-of-hiding-init/" + tail, "hand-written leaves",
+                    $"generated root, middle hides Init with `public new virtual void Init`, hand-written override, generated leaf that lists IInitSystem, OnInit {(calls ? "calls" : "does not call")} base.Init", Mk.Prog("",
+                    Sys("K1", "RootSystem", Mk.Pool("_a", Mk.C0, "protected")), Mk.Hand("K2", "Hiding", InitKind.PublicNewVirtual).With(c => c.BaseId = "K1"),
+                    Mk.Hand("K3", "Between", InitKind.PublicOverride).With(c => c.BaseId = "K2"),
+                    Sys("K4", "Leaf", Mk.Pool("_l", Mk.C1)).With(c => { c.BaseId = "K3"; c.ListsInit = true; c.OnInitCallsBase = calls; })), "K4");
+            }
+
+            // A component type that joins the compilation after the generator ran (another generator's output): the
+            // generator sees [Inc(typeof(L0))] with an unresolved type. 2.4.0 and older threw on it.
+            yield return S("F-late-type-inc", "attributes", "[Inc(typeof(L0))] with a component type added to the compilation after the generator ran, next to an unrelated system", Mk.Prog("",
+                Sys("K1", "LateFilter", Mk.Filt("_f", new[] { Mk.Late0 })), Sys("K2", "Other", Mk.Pool("_b", Mk.C1))), "K1");
+            yield return S("F-late-type-mixed", "attributes", "[Inc(typeof(C0), typeof(L0))] [Exc(typeof(L1))] with late component types, and a [Pool] of a late type", Mk.Prog("",
+                Sys("K1", "LateMixed", Mk.Filt("_f", new[] { Mk.C0, Mk.Late0 }, new[] { Mk.Late1 }), Mk.Pool("_p", Mk.Late0)), Sys("K2", "Other", Mk.Pool("_b", Mk.C1))), "K1");
+
             // One Lib compiled for the Editor (with an editor-only generated subclass) and for the Player.
             foreach (bool editor in new[] { true, false }) {
                 foreach (bool lists in new[] { true, false }) {
@@ -457,11 +541,42 @@ namespace KenseiStand.Generator {
             yield return S("N-KECS010-record", "diagnostics", "partial record with injected fields", Mk.Prog("", Sys("K1", "Broken").With(c => { c.Kind = "record"; c.OnInit = false; })));
             yield return S("N-KECS011-record", "diagnostics", "nested in a partial record", Mk.Prog("", Sys("K1", "Broken").With(c => c.Outers.Add(new OuterModel { Name = "Outer", Kind = OuterKind.Record }))));
             yield return S("N-KECS011-interface", "diagnostics", "nested in a partial interface", Mk.Prog("", Sys("K1", "Broken").With(c => c.Outers.Add(new OuterModel { Name = "IOuter", Kind = OuterKind.Interface }))));
+            // 2.5.0: KECS018 instead of generated code that does not compile (CS0102, CS0542), KECS019 instead of a filter
+            // that throws when Init builds it.
+            yield return S("N-KECS018-field", "diagnostics", "a field named Init next to injected fields", Mk.Prog("", Sys("K1", "Broken").With(c => { c.Init = InitKind.FieldNamedInit; c.OnInit = false; })));
+            yield return S("N-KECS018-property", "diagnostics", "a property named Init next to injected fields", Mk.Prog("", Sys("K1", "Broken").With(c => { c.Init = InitKind.PropertyNamedInit; c.OnInit = false; })));
+            yield return S("N-KECS018-class-name", "diagnostics", "a system class named Init", Mk.Prog("", Sys("K1", "Init").With(c => c.OnInit = false)));
+            yield return S("N-KECS019-inc", "diagnostics", "[Inc(typeof(C0))] [Exc(typeof(C0))]", Mk.Prog("", Sys("K1", "Broken", Mk.Filt("_a", new[] { Mk.C0 }, new[] { Mk.C0 }))));
+            yield return S("N-KECS019-any", "diagnostics", "[Inc(typeof(C1))] [Exc(typeof(C0))] [Any(typeof(C0), typeof(C2))]", Mk.Prog("", Sys("K1", "Broken", Mk.Filt("_a", new[] { Mk.C1 }, new[] { Mk.C0 }, new[] { Mk.C0, Mk.C2 }))));
             yield return S("N-KECS012", "diagnostics", "generated base chained, derived OnInit calls base.Init", Mk.Prog("",
                 Sys("K1", "BaseSystem", Mk.Pool("_a", Mk.C0, "protected")), Sys("K2", "Derived", Mk.Pool("_b", Mk.C1)).With(c => { c.BaseId = "K1"; c.OnInitCallsBase = true; })));
             yield return S("N-cascade", "diagnostics", "non-partial generated base and a generated derived class (no second error)", Mk.Prog("",
                 Sys("K1", "BaseSystem", Mk.Pool("_a", Mk.C0, "protected")).With(c => { c.Partial = false; c.OnInit = false; }),
                 Sys("K2", "Derived", Mk.Pool("_b", Mk.C1)).With(c => { c.BaseId = "K1"; c.OnInit = false; })), "K2");
+            // The same through hand-written overrides of the Init the failed base would have got (found on 2.4.0).
+            yield return S("N-cascade-over-hand-override", "diagnostics", "generated base with KECS006 (explicit IInitSystem.Init above), hand-written override, generated leaf (no second error)", Mk.Prog("",
+                Mk.Hand("K1", "SystemBase", InitKind.VirtualThenExplicit, true),
+                Sys("K2", "Middle", Mk.Pool("_a", Mk.C0, "protected")).With(c => c.BaseId = "K1"),
+                Mk.Hand("K3", "Between", InitKind.PublicOverride).With(c => c.BaseId = "K2"),
+                Sys("K4", "Leaf", Mk.Pool("_l", Mk.C1)).With(c => c.BaseId = "K3")), "K4");
+            yield return S("N-cascade-over-two-hand-overrides", "diagnostics", "generated base with KECS006, two hand-written overrides in a row, generated leaf (no second error)", Mk.Prog("",
+                Mk.Hand("K1", "SystemBase", InitKind.VirtualThenExplicit, true),
+                Sys("K2", "Middle", Mk.Pool("_a", Mk.C0, "protected")).With(c => c.BaseId = "K1"),
+                Mk.Hand("K3", "First", InitKind.PublicOverride).With(c => c.BaseId = "K2"),
+                Mk.Hand("K4", "Second", InitKind.PublicOverride).With(c => c.BaseId = "K3"),
+                Sys("K5", "Leaf", Mk.Pool("_l", Mk.C1)).With(c => c.BaseId = "K4")), "K5");
+            // 2.5.0: the base.Init call of the 2.1 layout must arrive (found on 2.4.0 as a question).
+            yield return S("N-KECS006-layout21-call-diverted", "diagnostics", "base : IInitSystem with `public void Init`, middle `Init(in World, SharedData)`, generated leaf that lists IInitSystem and calls base.Init from OnInit (the overload takes the call)", Mk.Prog("",
+                Mk.Hand("K1", "SystemBase", InitKind.PublicNonVirtual, true), Mk.Hand("K2", "Helper", InitKind.InParam).With(c => c.BaseId = "K1"),
+                Sys("K3", "Leaf", Mk.Pool("_l", Mk.C1)).With(c => { c.BaseId = "K2"; c.ListsInit = true; c.OnInitCallsBase = true; })), "K3");
+            yield return S("N-KECS006-layout21-call-diverted-fields", "diagnostics", "generated root, middle hides Init with `public new void Init` that calls base.Init, then `Init(World, object)`, generated leaf that lists IInitSystem and calls base.Init from OnInit (the overload takes the call)", Mk.Prog("",
+                Sys("K1", "RootSystem", Mk.Pool("_a", Mk.C0, "protected")), Mk.Hand("K2", "Hiding", InitKind.PublicNewForward).With(c => c.BaseId = "K1"),
+                Mk.Hand("K3", "Helper", InitKind.OverloadObject).With(c => c.BaseId = "K2"),
+                Sys("K4", "Leaf", Mk.Pool("_l", Mk.C1)).With(c => { c.BaseId = "K3"; c.ListsInit = true; c.OnInitCallsBase = true; })), "K4");
+            yield return S("F-layout21-abstract-overload-call", "diagnostics", "control: abstract base Init, abstract middle `Init(World, object)`, generated leaf whose OnInit calls base.Init (a call of the overload: an abstract Init has nothing to skip)", Mk.Prog("",
+                Mk.Hand("K1", "SystemRoot", InitKind.PublicAbstract, true).With(c => c.Abstract = true),
+                Mk.Hand("K2", "ObjectHelper", InitKind.OverloadObject).With(c => { c.BaseId = "K1"; c.Abstract = true; }),
+                Sys("K3", "Leaf", Mk.Pool("_l", Mk.C1)).With(c => { c.BaseId = "K2"; c.OnInitCallsBase = true; })), "K3");
         }
     }
 }

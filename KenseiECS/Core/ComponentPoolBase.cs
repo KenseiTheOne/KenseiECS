@@ -122,9 +122,15 @@ namespace KenseiECS {
 
         internal abstract void CopyTo(int srcEntityIndex, int dstEntityIndex);
 
+        // Snapshot save: the components of live entities (SavedCount of them). A dying entity's (Save
+        // called by a listener of its DestroyEntity) and the orphans of an interrupted DestroyEntity
+        // belong to no entity of the snapshot and are left out.
+        internal abstract int SavedCount();
         internal abstract void WriteComponents(System.IO.BinaryWriter writer, object formatter);
 
-        internal abstract void ReadComponent(System.IO.BinaryReader reader, int entityIndex, object formatter);
+        internal abstract void ReadComponent(System.IO.BinaryReader reader, int entityIndex, object formatter, int generation);
+
+        internal abstract void AgeChangeVersions(int current, bool wrap);
 
 #if KENSEI_DEBUG
         /// <summary> Boxing access for debug and inspector. Not for runtime. </summary>

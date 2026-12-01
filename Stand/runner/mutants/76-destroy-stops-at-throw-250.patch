@@ -1,0 +1,34 @@
+Mutant: destroy-stops-at-throw-250
+Kind: bug
+Class: lifecycle
+Configs: rel, dbg
+Since: 2.5.0
+Version-note: rolls back a fix of 2.5.0 (CHANGELOG [Unreleased], Fixed); up to 2.4.0 Destroy stopped at the first throwing system, which those versions leave undocumented (contract question Q-DESTROY-THROWS)
+Expect: RUNNER-DESTROY-THROWS
+Why: Destroy stops at the first system whose Destroy throws, as in 2.4.0: the systems after it are not destroyed and a nested runner after it stays initialized
+
+diff --git a/KenseiECS/Systems/SystemsRunner.cs b/KenseiECS/Systems/SystemsRunner.cs
+--- a/KenseiECS/Systems/SystemsRunner.cs
++++ b/KenseiECS/Systems/SystemsRunner.cs
+@@ -1081,20 +1081,7 @@
+                     nested.DestroyAll(world, ref errors);
+                     continue;
+                 }
+-                try {
+-                    // A class derived from SystemsRunner may implement IDestroySystem.Destroy again
+-                    // (its own teardown around the base call): it is called through the interface, once,
+-                    // like the Destroy of any system.
+-                    system.Destroy(world);
+-                } catch (Exception e) {
+-                    errors ??= new List<Exception>();
+-                    if (e is AggregateException several && several.Data.Contains(DestroyFailureKey)) {
+-                        // Several systems of the nested runner threw: its flat list joins this one.
+-                        errors.AddRange(several.InnerExceptions);
+-                    } else {
+-                        errors.Add(e);
+-                    }
+-                }
++                system.Destroy(world);
+                 // A derived Destroy that threw before it reached the base call, or does not make it,
+                 // must not keep the runner's systems from being destroyed.
+                 nested?.DestroyAll(world, ref errors);

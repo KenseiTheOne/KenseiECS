@@ -65,7 +65,7 @@ namespace KenseiStand.FuzzCore {
             "warmup-destroy", "mutual-remove", "replace-in-slot", "exc-filter", "writeback", "stale-addevent",
             "copy-destroy", "unlisten-continue", "readd", "dying-readd", "iterate",
             "leave-readd", "warmup-companion", "remove-in-onadded", "reentrant-self",
-            "group-conflict", "listeners-change",
+            "group-conflict", "listeners-change", "typed-change-in-add",
         };
 
         private readonly HashSet<string> _exclude;
@@ -727,6 +727,42 @@ namespace KenseiStand.FuzzCore {
                     if (_r.P(0.5)) {
                         ops.Add(Create(tt));
                     }
+                    break;
+                }
+                case "typed-change-in-add": {
+                    // A filter or world listener of an Add subscribes a typed listener of the component being added, and
+                    // sometimes unsubscribes one. The typed listeners that Add tells depend on the documents of the tree
+                    // (claim typed-subscribed-later; since 2.5.0 the ones subscribed when the Add started, less the
+                    // unsubscribed): the pool has a typed listener when the Add starts in most blocks and none in the
+                    // rest, and the second Add shows that the new listener hears the next one.
+                    string tt = _r.Pick(new[] { "A", "B", "C", "D", "R" });
+                    bool byWorld = _r.P(0.4);
+                    ListenerDef lc;
+                    if (byWorld) {
+                        lc = NewListener("world");
+                    } else {
+                        var f = NewFilter((new[] { tt }, Array.Empty<string>(), Array.Empty<string>()));
+                        ops.Add(f);
+                        lc = NewListener("filter", f: f.F);
+                    }
+                    var l1 = NewListener("typed", t: tt);
+                    var l2 = NewListener("typed", t: tt);
+                    var change = new Rule { On = byWorld ? "compAdded" : "enter", Max = 1, T = byWorld ? tt : null };
+                    change.Do.Add(new Step { A = "listen", Lid = l2.Lid });
+                    if (_r.P(0.4)) {
+                        change.Do.Add(new Step { A = "unlisten", Lid = l1.Lid });
+                    }
+                    lc.Rules.Add(change);
+                    l1.Rules.Add(new Rule { On = "added", Max = 2, Do = { new Step { A = "mark", Who = "self", T = "D" } } });
+                    l2.Rules.Add(new Rule { On = "added", Max = 2 });
+                    ops.Add(new Op { K = "listen", Lid = lc.Lid });
+                    if (_r.P(0.7)) {
+                        ops.Add(new Op { K = "listen", Lid = l1.Lid });
+                    }
+                    var e = Create("Tag");
+                    ops.Add(e);
+                    ops.Add(new Op { K = "add", E = e.Name, T = tt, Id = Id(), P = _r.Int(10) });
+                    ops.Add(Create(tt));
                     break;
                 }
                 case "reentrant-self": {

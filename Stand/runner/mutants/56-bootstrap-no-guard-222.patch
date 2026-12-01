@@ -3,7 +3,8 @@ Kind: bug
 Class: bootstrap
 Configs: rel, dbg
 Since: 2.2.2
-Version-note: the 2.2.2 EcsBootstrap; bootstrap-no-guard is the same mutant for 2.2.1 and older
+Until: 2.4.0
+Version-note: the EcsBootstrap of 2.2.2 to 2.4.0 (2.5.0 rewrote its messages, bootstrap-no-guard-250 is the same mutant there); bootstrap-no-guard is the same mutant for 2.2.1 and older
 Expect: BOOTSTRAP-ISINITIALIZED-GUARD
 Why: EcsBootstrap runs FixedUpdate after a failed Start
 

@@ -555,7 +555,12 @@ namespace Stand.Runner {
 
         // ------------------------------------------------------------ observations -> contract questions
 
+        // 2.5.0 documents what Destroy does when a Destroy throws (RUNNER-DESTROY-THROWS); older trees leave it open.
         private static void ObserveDestroyThrows(Ctx ctx, CustomResult result) {
+            if (ctx.Profile.DestroyThrowsChecked) {
+                CheckDestroyThrows(result);
+                return;
+            }
             var world = new World();
             var j = new Journal();
             var group = new SystemsRunner(world);
@@ -586,6 +591,34 @@ namespace Stand.Runner {
                 ObservedKey = (thrown != null ? thrown.GetType().Name : "none") + "|" + destroyLog + "|group-initialized=" + groupStillInit + "|" + reinitLog,
                 WhyNotFinding = "What Destroy() does when a Destroy throws is not documented (the rollback of Init is described separately and is checked)."
             });
+        }
+
+        private static void CheckDestroyThrows(CustomResult result) {
+            var failed = new List<string>();
+            for (int layout = 0; layout < DestroyThrows.Layouts.Length; layout++) {
+                string place = DestroyThrows.Layouts[layout];
+                string problem;
+                try {
+                    problem = DestroyThrows.Check(layout);
+                } catch (Exception e) {
+                    problem = DestroyThrows.Tree(layout) + ": the scenario threw " + Journal.Describe(e);
+                }
+                if (problem == null) {
+                    continue;
+                }
+                failed.Add(place);
+                result.Findings.Add(new CustomFinding {
+                    Rule = Rules.DestroyThrows,
+                    Scenario = "destroy-throws",
+                    Place = "destroy-throws:" + place,
+                    Message = "Destroy() with a throwing Destroy, " + problem,
+                    ReproBody = "// " + DestroyThrows.Tree(layout) + ": Destroy(), then Init() again (see DestroyThrows.Check in ReproKit.cs)\n        " +
+                                "return DestroyThrows.Check(" + layout + ");"
+                });
+            }
+            result.Scenarios.Add(failed.Count == 0
+                ? ("destroy-throws", "pass", "a Destroy that throws does not stop the others: every system destroyed, nested runners uninitialized, the exception rethrown as is or flat")
+                : ("destroy-throws", "finding", Rules.DestroyThrows + " @ " + string.Join(", ", failed)));
         }
 
         private static void ObserveRollbackErrorOrder(Ctx ctx, CustomResult result) {

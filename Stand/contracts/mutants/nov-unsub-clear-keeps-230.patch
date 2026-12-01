@@ -1,7 +1,8 @@
 Mutant: nov-unsub-clear-keeps-230
 Kind: bug
 Since: 2.3.0
-Version-note: the 2.3.0 API (Filter.ReservedCount from the types, World.UnsubscribeLater); older trees have nothing to break
+Until: 2.4.0
+Version-note: the 2.3.0 API (Filter.ReservedCount from the types, World.UnsubscribeLater), up to 2.4.0 (2.5.0 rewrote the end of World.Clear, which now rethrows the first exception of an AutoReset after clearing everything; nov-unsub-clear-keeps-250 is the same mutant there); older trees have nothing to break
 Class: same class, new place (2.3.0: World.UnsubscribeLater)
 Configs: rel, dbg
 Expect: defect unsub-later:clear-drops repro-verified

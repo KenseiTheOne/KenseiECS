@@ -731,7 +731,10 @@ namespace Stand.Contracts {
             list.Add(new Claim {
                 Id = "lifecycle/destroyed-create-pool", DebugCheck = true, Since = "2.2.0",
                 Quote = "`CreateEntity` / `Pool<T>` after `World.Destroy` | `NullReferenceException` | `ObjectDisposedException`",
-                Phrases = new[] { "CreateEntity / Pool<T> after World.Destroy | NullReferenceException | ObjectDisposedException", "in release they fail with NullReferenceException" },
+                // 2.5.0 says what release does per runtime (NullReferenceException on Mono and .NET, a crash on
+                // IL2CPP, which this stand does not run): the last two phrases are its wording.
+                Phrases = new[] { "CreateEntity / Pool<T> after World.Destroy | NullReferenceException | ObjectDisposedException", "in release they fail with NullReferenceException",
+                    "CreateEntity / Pool<T> after World.Destroy | NullReferenceException on Mono and .NET", "on Mono and .NET they fail with NullReferenceException" },
                 Applies = cc => cc.Scenario == Scenarios.WorldDestroyed && cc.Threw
                     && ((cc.IsWorld && (cc.Name == "CreateEntity" || cc.Name == "Pool") && !cc.Member.IsExtension)
                         || cc.PassesThrough("KenseiECS.World.Pool", "KenseiECS.World.CreateEntity", "KenseiECS.World.CreateEntityInternal")),

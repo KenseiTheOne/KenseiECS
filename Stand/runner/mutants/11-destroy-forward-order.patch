@@ -2,6 +2,8 @@ Mutant: destroy-forward-order
 Kind: bug
 Class: lifecycle
 Configs: rel, dbg
+Until: 2.4.0
+Version-note: the Destroy loop of 2.4.0 and older (2.5.0 moved it into DestroyAll, which goes on past a throwing Destroy; destroy-forward-order-250 is the same mutant there)
 Expect: RUNNER-DESTROY-SEQUENCE, BOOTSTRAP-LIFECYCLE
 Why: Destroy runs in registration order
 

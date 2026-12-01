@@ -12,7 +12,9 @@ namespace KenseiECS.Example {
     internal struct PreyTag     : IComponent { }
     internal struct MoveTimer   : IComponent { public int Ticks; public int Interval; }
     internal struct FreezeTimer : IComponent { public int Ticks; }
-    internal struct Chasing     : IComponent { public int TargetIndex; }
+    // An Entity handle, not the int index a filter yields: Chasing outlives the loop that set it,
+    // and the slot of a caught prey is reused by the next one that spawns.
+    internal struct Chasing     : IComponent { public Entity Target; }
     internal struct Fleeing     : IComponent { }
 
     // ==========================================================================
@@ -112,10 +114,11 @@ namespace KenseiECS.Example {
 
                 var entity = world.GetEntity(pred);
                 if (best >= 0) {
+                    var target = world.GetEntity(best);
                     if (_chasing.Has(pred)) {
-                        _chasing.Get(pred).TargetIndex = best;
+                        _chasing.Get(pred).Target = target;
                     } else {
-                        world.Add(entity, new Chasing { TargetIndex = best });
+                        world.Add(entity, new Chasing { Target = target });
                     }
                 } else if (_chasing.Has(pred)) {
                     world.Remove<Chasing>(entity);
@@ -202,9 +205,9 @@ namespace KenseiECS.Example {
                 ref var pos = ref _pos.Get(e);
 
                 if (_chasing.Has(e)) {
-                    int target = _chasing.Get(e).TargetIndex;
-                    if (_pos.Has(target)) {
-                        MoveHelpers.StepTowards(ref pos, _pos.Get(target));
+                    var target = _chasing.Get(e).Target;
+                    if (world.IsAlive(target)) {
+                        MoveHelpers.StepTowards(ref pos, _pos.Get(target.Index));
                     }
                 } else if (_cfg.Rng.NextDouble() < 0.5) {
                     MoveHelpers.RandomStep(ref pos, _cfg.Rng);
@@ -475,6 +478,8 @@ namespace KenseiECS.Example {
     // ==========================================================================
 
     internal static class Program {
+        private const int HeadlessSeed = 1;
+
         private static int Main(string[] args) {
             if (args.Length == 2 && args[0] == "--headless") {
                 return RunHeadless(int.Parse(args[1]));
@@ -492,7 +497,9 @@ namespace KenseiECS.Example {
                 InitialPoolDenseCapacity = 16
             });
 
-            var cfg    = new GameConfig();
+            // A fixed seed: every run prints the same output, so CI and a local run can be compared.
+            // The interactive game keeps an unseeded Random.
+            var cfg    = new GameConfig { Rng = new Random(HeadlessSeed) };
             var state  = new GameState();
             var shared = new SharedData();
             shared.Add(cfg);

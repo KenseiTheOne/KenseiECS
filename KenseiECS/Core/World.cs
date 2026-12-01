@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 #if ENABLE_IL2CPP
 using Unity.IL2CPP.CompilerServices;
@@ -117,6 +118,96 @@ namespace KenseiECS {
         // structural hot path tests one bool.
         private bool _dispatch;
 
+        // World listener notifications in progress, innermost last (BeginNotify, NotifyWorld).
+        // Allocated with the first world listener; indexed again after every callback, since a nested
+        // notification may grow it.
+        private struct NotifyFrame {
+            // The entity: slot and generation.
+            public int Slot;
+            public int Generation;
+            // The component type, or LifecycleKey for OnEntityCreated/OnEntityDestroyed.
+            public int Key;
+            // NotifyAdded, NotifyRemoved, NotifyCreated or NotifyDestroyed.
+            public int Kind;
+            // Position in the listeners being told of the one being told; -1 before the first.
+            public int Told;
+            // Position of the last listener to be told; -2 while NotifyWorld has not chosen them.
+            public int Last;
+            // The listener array when the change happened (the notification began), once a listener
+            // subscribed or unsubscribed since (AddEventListener and RemoveEventListener set it); null
+            // while _eventListeners is still that array.
+            public IWorldEventListener[] Base;
+            // The listeners being told when they are not simply Base (NotifyWorld: some of the base
+            // unsubscribed, or the notification is nested in one whose listeners changed); null
+            // while they are.
+            public IWorldEventListener[] Listeners;
+        }
+
+        private NotifyFrame[] _notify;
+        private int _notifyDepth;
+
+        // The entity CreateEntity or CopyEntity is making without a world listener (none when it began):
+        // its OnEntityCreated has not been sent. The innermost one; Generation 0 (no entity has it): none.
+        // The ones it is nested in (a listener of a component of an entity being made creates another)
+        // are in _unannouncedOuter, which is allocated only when such a creation nests in another.
+        // Set and restored without a finally, which would cost the CreateEntity of every world (about 5%):
+        // an exception out of a CreateEntity or CopyEntity leaves its entity here, and that entity is
+        // never announced, so it is right that no OnEntityDestroyed is sent for it either. Such entries
+        // are dropped where no creation runs: NextTick and the end of the outermost SystemsRunner.Run.
+        private Entity _unannounced;
+        private Entity[] _unannouncedOuter;
+        private int _unannouncedDepth;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void BeginUnannounced(Entity entity, Entity outer) {
+            if (outer.Generation != 0) {
+                PushUnannounced(outer);
+            }
+            _unannounced = entity;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void EndUnannounced(Entity outer, int outerDepth) {
+            _unannounced = outer;
+            _unannouncedDepth = outerDepth;
+        }
+
+        // Where no CreateEntity or CopyEntity can be running: drops what an exception left (see above).
+        private void ForgetUnannounced() {
+            _unannounced = default;
+            _unannouncedDepth = 0;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void PushUnannounced(Entity outer) {
+            if (_unannouncedOuter == null || _unannouncedDepth == _unannouncedOuter.Length) {
+                Array.Resize(ref _unannouncedOuter, Math.Max(4, _unannouncedDepth * 2));
+            }
+            _unannouncedOuter[_unannouncedDepth++] = outer;
+        }
+
+        // The entity of the slot is one CreateEntity or CopyEntity is still making without having
+        // announced it (see _unannounced).
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool Unannounced(int entityIndex) {
+            int generation = _generations[entityIndex];
+            if (_unannounced.Index == entityIndex && _unannounced.Generation == generation) {
+                return true;
+            }
+            for (int i = 0; i < _unannouncedDepth; i++) {
+                if (_unannouncedOuter[i].Index == entityIndex && _unannouncedOuter[i].Generation == generation) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private const int LifecycleKey = -1;
+        private const int NotifyAdded = 0;
+        private const int NotifyRemoved = 1;
+        private const int NotifyCreated = 2;
+        private const int NotifyDestroyed = 3;
+
         // Incremented by Clear: a DestroyEntity that a listener interrupted with Clear stops (the
         // slot is no longer the dying entity's).
         private int _clears;
@@ -138,16 +229,128 @@ namespace KenseiECS {
         // Monotonic counter behind change tracking: every Add or Modify on a
         // tracking pool takes the next value, so "changed since I last ran" is
         // exact regardless of system order within a frame.
+        // After int.MaxValue it starts again at 1 (_changeVersionWrapped), so 0 and below never name a
+        // write. From then on two values are compared by their age, the number of writes since each
+        // (ChangedAfterWrap), which needs every stored version to stay younger than one turn of the
+        // counter: at the wrap and every ChangeVersionAgingPeriod writes after it, the versions stored
+        // in the tracking pools that are older than ChangeVersionAgeLimit are given exactly that age
+        // (AgeChangeVersions). Until the first wrap nothing is aged and versions compare as plain ints.
         private int _changeVersion;
+        private bool _changeVersionWrapped;
+        // 1 once a thread has begun the aging pass of the first wrap (FirstWrap).
+        private int _changeVersionWrapGate;
+
+        internal const int ChangeVersionAgingPeriod = 1 << 29;
+        internal const int ChangeVersionAgeLimit = 1 << 30;
+        // No stored version is older than ChangeVersionAgeLimit + ChangeVersionAgingPeriod once the
+        // counter has started again (the aging keeps them so). A stored version whose age comes out
+        // larger is ahead of the counter: Modify and MarkChanged in a ParallelRunner job increment the
+        // counter without synchronization, so a worker that read it late can store a value lower than
+        // versions other workers already handed out. Such a version is the newest (StoredChangeVersionAge).
+        internal const int ChangeVersionLeadLimit = ChangeVersionAgeLimit + ChangeVersionAgingPeriod + (1 << 28);
 
         /// <summary>
         /// Current change version. Capture it at the end of a system's Run and pass it to
         /// pool.ChangedSince next time to see only components modified since then.
         /// </summary>
+        /// <remarks>
+        /// The counter advances with every Add, Modify and MarkChanged on a tracking pool. After
+        /// <c>int.MaxValue</c> of them it starts again at 1, and <c>ChangedSince</c> keeps working across
+        /// that: compare versions with it, not with <c>&gt;</c>. Once the counter has started again, a
+        /// bookmark is exact for the next 2^30 (about a billion) such writes; against an older one a
+        /// component written before it can be reported as changed, and a bookmark older than
+        /// <c>int.MaxValue</c> writes means nothing. 0, the value of a world that tracked no write yet,
+        /// always stands for "everything changed since".
+        /// </remarks>
         public int ChangeVersion => _changeVersion;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal int NextChangeVersion() {
-            return ++_changeVersion;
+            int version = unchecked(_changeVersion + 1);
+            if ((version & (ChangeVersionAgingPeriod - 1)) == 0) {
+                version = AgeChangeVersions(version);
+            }
+            _changeVersion = version;
+            return version;
+        }
+
+        // The counter reached a multiple of ChangeVersionAgingPeriod, or passed int.MaxValue (the
+        // increment made it negative) and starts again at 1. At the wrap the ages are still plain
+        // differences; afterwards a stored version left alone for a whole turn would look new again,
+        // so the old ones are aged here before a period can take one that far.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private int AgeChangeVersions(int version) {
+            if (version < 0) {
+                if (!Volatile.Read(ref _changeVersionWrapped)) {
+                    FirstWrap();
+                } else {
+                    AgeStoredChangeVersions(int.MaxValue, false);
+                }
+                return 1;
+            }
+            if (_changeVersionWrapped) {
+                AgeStoredChangeVersions(version, false);
+            }
+            return version;
+        }
+
+        // The first wrap of the counter. The versions stored before it may be of any age, so they are aged
+        // by their plain difference to int.MaxValue (afterwards the aging keeps every stored version
+        // young, and a version that looks older than that is ahead of the counter). A version of the new
+        // turn, which starts again at 1, would look ancient to that pass: in a ParallelRunner job several
+        // workers may reach the wrap at once, so one of them ages and the others wait for it before they
+        // store a version of the new turn. Once per world, after two billion writes.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void FirstWrap() {
+            if (Interlocked.CompareExchange(ref _changeVersionWrapGate, 1, 0) == 0) {
+                try {
+                    AgeStoredChangeVersions(int.MaxValue, true);
+                } finally {
+                    // Also if the pass threw: the waiting workers go on (no version is lost to the wait).
+                    Volatile.Write(ref _changeVersionWrapped, true);
+                }
+                return;
+            }
+            var spin = new SpinWait();
+            while (!Volatile.Read(ref _changeVersionWrapped)) {
+                spin.SpinOnce();
+            }
+        }
+
+        // wrap: the first wrap of the counter; the versions stored before it may be of any age then.
+        private void AgeStoredChangeVersions(int current, bool wrap) {
+            var pools = _pools;
+            for (int i = 0; i < pools.Length; i++) {
+                pools[i]?.AgeChangeVersions(current, wrap);
+            }
+        }
+
+        // The counter has started again at least once: plain comparison no longer orders versions.
+        internal bool ChangeVersionWrapped => _changeVersionWrapped;
+
+        // Number of writes between a version and the counter value `current`, on the ring 1..int.MaxValue.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static int ChangeVersionAge(int current, int version) {
+            int age = current - version;
+            return age < 0 ? age + int.MaxValue : age;
+        }
+
+        // The age of a version stored in a tracking pool once the counter has started again: a version
+        // ahead of the counter (see ChangeVersionLeadLimit) is the newest, age 0.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static int StoredChangeVersionAge(int current, int version) {
+            int age = ChangeVersionAge(current, version);
+            return age > ChangeVersionLeadLimit ? 0 : age;
+        }
+
+        // ChangedSince once the counter has started again: the component's version is younger than the
+        // bookmark. A bookmark of 0 or below was never the value of a write: everything changed since.
+        internal bool ChangedAfterWrap(int changed, int version) {
+            if (version <= 0) {
+                return true;
+            }
+            int current = _changeVersion;
+            return StoredChangeVersionAge(current, changed) < ChangeVersionAge(current, version);
         }
 
 #if KENSEI_DEBUG
@@ -212,7 +415,11 @@ namespace KenseiECS {
         public void NextTick() {
             _tick++;
             if (_runDepth == 0) {
+                ForgetUnannounced();
                 ApplyPendingUnsubscribes();
+#if KENSEI_DEBUG
+                ReleaseIterationGuards(true);
+#endif
             }
         }
 
@@ -224,7 +431,11 @@ namespace KenseiECS {
 
         internal void ExitRun() {
             if (--_runDepth == 0) {
+                ForgetUnannounced();
                 ApplyPendingUnsubscribes();
+#if KENSEI_DEBUG
+                ReleaseIterationGuards(true);
+#endif
             }
         }
 
@@ -232,13 +443,47 @@ namespace KenseiECS {
         // the queue is applied must not replace that exception, so its own is dropped here.
         internal void ExitRunAfterFailure() {
             if (--_runDepth == 0) {
+                ForgetUnannounced();
                 try {
                     ApplyPendingUnsubscribes();
                 } catch {
                     // The system's exception is the one Run reports.
                 }
+#if KENSEI_DEBUG
+                // Released without a report: the system's exception is the one Run reports.
+                ReleaseIterationGuards(false);
+#endif
             }
         }
+
+#if KENSEI_DEBUG
+        // NextTick outside a Run and the end of the outermost SystemsRunner.Run: no foreach over a filter
+        // can be running here (unless one is wrapped around the call itself), so an iteration a filter
+        // still counts belongs to an enumerator driven by hand (GetEnumerator, MoveNext) that was never
+        // disposed. Its guard would stay held for good and check every later removal against a cursor
+        // nobody moves. The guards are released, then reported.
+        private void ReleaseIterationGuards(bool report) {
+            if (IsDestroyed) {
+                return;
+            }
+            System.Text.StringBuilder held = null;
+            for (int i = 0; i < _allFilters.Count; i++) {
+                var filter = _allFilters[i];
+                int count = filter.ReleaseIterationGuard();
+                if (count != 0 && report) {
+                    held ??= new System.Text.StringBuilder();
+                    held.Append(held.Length == 0 ? "" : ", ").Append(filter.ToString())
+                        .Append(count == 1 ? "" : " (" + count + " enumerators)");
+                }
+            }
+            if (held != null) {
+                throw new InvalidOperationException(
+                    "An iteration over " + held + " was never ended: Filter.GetEnumerator was called and the enumerator was not disposed " +
+                    "(drive it with foreach, or call Dispose when done, also after break), or a loop over the filter is still running around " +
+                    "this World.NextTick or SystemsRunner.Run. The removal-during-iteration guard of the filter has been released.");
+            }
+        }
+#endif
 
         private void ApplyPendingUnsubscribes() {
             if (!_hasPendingUnsubscribes || IsDestroyed) {
@@ -267,10 +512,14 @@ namespace KenseiECS {
 
         /// <summary> Register a world event listener. </summary>
         public void AddEventListener(IWorldEventListener listener) {
+            if (_notify == null) {
+                GrowNotify();
+            }
             var old = _eventListeners;
             var grown = new IWorldEventListener[old.Length + 1];
             Array.Copy(old, grown, old.Length);
             grown[old.Length] = listener;
+            KeepNotifiedArray(old);
             _eventListeners = grown;
             RefreshDispatch();
         }
@@ -286,8 +535,19 @@ namespace KenseiECS {
             var shrunk = new IWorldEventListener[old.Length - 1];
             Array.Copy(old, 0, shrunk, 0, idx);
             Array.Copy(old, idx + 1, shrunk, idx, old.Length - idx - 1);
+            KeepNotifiedArray(old);
             _eventListeners = shrunk;
             RefreshDispatch();
+        }
+
+        // The listener array is about to be replaced: the notifications in progress keep the array
+        // they began with (NotifyFrame.Base).
+        private void KeepNotifiedArray(IWorldEventListener[] current) {
+            for (int f = 0; f < _notifyDepth; f++) {
+                if (_notify[f].Base == null) {
+                    _notify[f].Base = current;
+                }
+            }
         }
 
         internal void SuppressEvents(bool suppress) {
@@ -413,6 +673,9 @@ namespace KenseiECS {
             _filtersByType = new TypeFilters[_config.InitialPoolCount];
             _nextIndex = 0;
             _aliveCount = 0;
+#if UNITY_EDITOR || KENSEI_DEBUG
+            WorldRegistry.Register(this);
+#endif
         }
 
         // =====================================================================
@@ -450,6 +713,7 @@ namespace KenseiECS {
             _freeCount = 0;
             _nextIndex = 0;
             _aliveCount = 0;
+            _keptSlots?.Clear();
             _tick = 0;
             _clears++;
             _releases++;
@@ -457,8 +721,19 @@ namespace KenseiECS {
             _names.Clear();
 #endif
 
+            // An AutoReset that throws does not leave the world half cleared: every pool, filter and
+            // group is still cleared, then the first exception leaves.
+            Exception failed = null;
             for (int i = 0; i < _pools.Length; i++) {
-                _pools[i]?.Clear();
+                var pool = _pools[i];
+                if (pool == null) {
+                    continue;
+                }
+                try {
+                    pool.Clear();
+                } catch (Exception e) {
+                    failed ??= e;
+                }
             }
             _orphans = false;
 
@@ -475,6 +750,10 @@ namespace KenseiECS {
                 _pendingUnsubscribes[i].Clear();
             }
             _hasPendingUnsubscribes = false;
+
+            if (failed != null) {
+                ExceptionDispatchInfo.Capture(failed).Throw();
+            }
         }
 
         /// <summary>
@@ -482,14 +761,32 @@ namespace KenseiECS {
         /// World instance should not be used after this call. Calling it again is a no-op;
         /// <see cref="Clear"/>, <see cref="ReserveEntities"/>, every Reserve and filter creation throw
         /// <see cref="ObjectDisposedException"/>, and so do CreateEntity and Pool under KENSEI_DEBUG.
+        /// In release CreateEntity and Pool are not checked: NullReferenceException on Mono and .NET, and
+        /// on IL2CPP, where World has no null checks, a crash of the player.
+        /// If an AutoReset throws while the components are cleared, the world is destroyed all the
+        /// same (<see cref="IsDestroyed"/> is true, a second call is a no-op), then the first such
+        /// exception is rethrown.
         /// </summary>
         public void Destroy() {
             if (IsDestroyed) {
                 return;
             }
-            Clear();
+            try {
+                // Clear finishes before it rethrows what an AutoReset threw.
+                Clear();
+            } finally {
+                Release();
+            }
+        }
+
+        // The end of Destroy, also when Clear threw: the world drops out of the debug tools and lets go
+        // of its storage. Nothing here runs user code.
+        private void Release() {
 #if KENSEI_DEBUG
             EcsProfiler.OnWorldDestroyed(this);
+#endif
+#if UNITY_EDITOR || KENSEI_DEBUG
+            WorldRegistry.Unregister(this);
 #endif
             _eventListeners = Array.Empty<IWorldEventListener>();
             _dispatch = false;
@@ -900,7 +1197,7 @@ namespace KenseiECS {
         }
 
         // Debug-only guard for operations that would otherwise fail with a NullReferenceException
-        // on a destroyed world.
+        // on a destroyed world (on IL2CPP, without null checks here, with a crash).
         private void ThrowIfDestroyed(string operation) {
             if (IsDestroyed) {
                 throw new ObjectDisposedException(nameof(World), $"World.{operation} after World.Destroy");
@@ -927,15 +1224,112 @@ namespace KenseiECS {
             }
         }
 
-        internal void FinishRestore(int tick) {
+        // Slots kept off the free list until Clear (ReleaseSlot of an interrupted destroy with orphans,
+        // and a snapshot restore of such a slot). Null until the first.
+        private List<int> _keptSlots;
+
+        private void KeepSlot(int slot) {
+            (_keptSlots ??= new List<int>()).Add(slot);
+        }
+
+        internal int KeptSlotCount => _keptSlots?.Count ?? 0;
+
+        internal int KeptSlotAt(int position) {
+            return _keptSlots[position];
+        }
+
+        // Snapshot save: the free-slot list, bottom to top (CreateEntity takes the top one first).
+        internal int FreeSlotCount => _freeCount;
+
+        internal int FreeSlotAt(int position) {
+            return _freeIndices[position];
+        }
+
+        // Snapshot restore (version 2): a slot that held no entity in the saved world. `generation` is
+        // its generation there; `savedFree` tells whether it was below the saved world's high-water
+        // mark (a free slot: its next entity gets generation + 1) or above it (a slot a Clear left
+        // with a raised generation: its next entity gets that generation). `savedMark` and `ownMark`
+        // are the high-water marks of the saved world and of this one before the restore.
+        // The world loaded into may have a past of its own in the slot, as after a Clear before a
+        // rollback: the handles of entities that lived there after the snapshot was taken may still be
+        // kept by a view or a system. Of the generations the two worlds would give the next entity in
+        // the slot the later one is kept, so a handle that is dead in either world stays dead. A slot
+        // this world never used takes the saved generation as it is, and the next entity there gets
+        // the handle it would have got in the saved world.
+        internal void RestoreFreeSlot(int index, int generation, bool savedFree, int savedMark, int ownMark) {
+            if (index >= _generations.Length) {
+                GrowEntityCapacity(index);
+            }
+            if (_alive[index]) {
+                throw new InvalidOperationException($"Snapshot restores entity slot {index} twice");
+            }
+            int next = savedFree ? NextGeneration(generation) : generation;
+            int own = _generations[index];
+            if (index < ownMark) {
+                // A free slot of this world.
+                next = LaterGeneration(next, NextGeneration(own));
+            } else if (own != 1) {
+                // Above this world's mark, raised by a Clear.
+                next = LaterGeneration(next, own);
+            }
+            // Below the high-water mark of the restored world the slot is free: its next entity gets one
+            // more than the stored generation.
+            bool free = index < savedMark || index < ownMark;
+            _generations[index] = free ? PreviousGeneration(next) : next;
+        }
+
+        // The generation the next entity in a free slot gets: one more, skipping 0, as in
+        // CreateEntityInternal.
+        private static int NextGeneration(int generation) {
+            generation = unchecked(generation + 1);
+            return generation == 0 ? 1 : generation;
+        }
+
+        private static int PreviousGeneration(int generation) {
+            generation = unchecked(generation - 1);
+            return generation == 0 ? -1 : generation;
+        }
+
+        // The later of two generations of one slot. Generations count up past int.MaxValue into the
+        // negative numbers, so "later" is the sign of the difference, as for sequence numbers.
+        private static int LaterGeneration(int a, int b) {
+            return unchecked(a - b) >= 0 ? a : b;
+        }
+
+        // savedMark is the saved world's high-water mark (0 in a version 1 snapshot, which does not
+        // store it): the slots below it that hold no entity are free here as they were there.
+        // savedFreeList holds them in the order of the saved world's free-slot list, bottom to top
+        // (none for version 1), and `listed` marks them: the entities created after Load take the
+        // slots, and get the handles, they would have got in the saved world. Every other slot without
+        // an entity below the new high-water mark (this world's own free slots above the saved mark;
+        // all of them for version 1) goes below those, lowest on top: they are taken in ascending
+        // order once the saved list runs out, as the saved world would take new slots.
+        // The kept slots (kept, keptCount: the saved world kept them off its free list until Clear) are
+        // kept off here too, marked in `listed` as well.
+        internal void FinishRestore(int tick, int savedMark, int[] savedFreeList, int savedFreeCount, bool[] listed,
+            int[] kept, int keptCount) {
+            if (savedMark > _nextIndex) {
+                if (savedMark > _generations.Length) {
+                    GrowEntityCapacity(savedMark - 1);
+                }
+                _nextIndex = savedMark;
+            }
             _freeCount = 0;
+            if (_freeIndices.Length < _nextIndex) {
+                _freeIndices = new int[Math.Max(_freeIndices.Length * 2, _nextIndex)];
+            }
             for (int i = _nextIndex - 1; i >= 0; i--) {
-                if (!_alive[i]) {
-                    if (_freeCount == _freeIndices.Length) {
-                        Array.Resize(ref _freeIndices, _freeIndices.Length * 2);
-                    }
+                if (!_alive[i] && (i >= listed.Length || !listed[i])) {
                     _freeIndices[_freeCount++] = i;
                 }
+            }
+            for (int i = 0; i < savedFreeCount; i++) {
+                _freeIndices[_freeCount++] = savedFreeList[i];
+            }
+            // This world's own kept slots hold no orphans (Load refuses those): they are free above.
+            _keptSlots?.Clear();
+            for (int i = 0; i < keptCount; i++) {
+                KeepSlot(kept[i]);
             }
             _tick = tick;
         }
@@ -994,13 +1388,70 @@ namespace KenseiECS {
         /// Create an entity with one initial component.
         /// OnEntityCreated fires after the component is added, so listeners never
         /// observe an entity without components. If a listener of the component destroys
-        /// the entity, OnEntityCreated does not fire and the returned handle is dead.
+        /// the entity, OnEntityCreated does not fire and the returned handle is dead; neither
+        /// does OnEntityDestroyed for it, which would tell world listeners of an entity they never
+        /// heard of.
         /// </summary>
         public Entity CreateEntity<T>(T component) where T : struct, IComponent {
+            if (_dispatch) {
+                return CreateEntityNotifying(component);
+            }
             var entity = CreateEntityInternal();
+            // The entity is not announced yet (see _unannounced), until OnEntityCreated.
+            var outer = _unannounced;
+            int outerDepth = _unannouncedDepth;
+            BeginUnannounced(entity, outer);
             Add(entity, component);
+            EndUnannounced(outer, outerDepth);
+            // A listener of the component may have subscribed the first world listener.
             DispatchEntityCreated(entity);
             return entity;
+        }
+
+        // CreateEntityInternal while world listeners may be notified. When the slot it hands out next
+        // is one whose old entity world listeners are still being told lost a component (a listener
+        // destroyed the entity during that removal and now creates another: a replacement), those
+        // listeners are told first (FinishRemovalsOfSlot): the removal holds, the old entity is gone,
+        // and they hear it before the new entity's events on the same index. The slot is handed out
+        // as it would be without listeners: a listener never changes which slot or handle an entity
+        // gets. Only the paths that dispatch pay for the check: without world listeners no
+        // notification is open.
+        private Entity CreateEntityNotified() {
+            FinishRemovalsOfNextSlot();
+            return CreateEntityInternal();
+        }
+
+        private void FinishRemovalsOfNextSlot() {
+            int free;
+            while (_notifyDepth != 0 && (free = _freeCount) > 0 && RemovalOpen(_freeIndices[free - 1])) {
+                FinishRemovalsOfSlot(_freeIndices[free - 1]);
+            }
+        }
+
+        // CreateEntity with world listeners: the creation is a notification of its own from the start
+        // (BeginNotify), so a DestroyEntity of the new entity by a listener of its component, before
+        // OnEntityCreated, tells no world listener of it (see NotifyWorld).
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private Entity CreateEntityNotifying<T>(T component) where T : struct, IComponent {
+            var entity = CreateEntityNotified();
+            int depth = BeginNotify(entity.Index, LifecycleKey, NotifyCreated);
+            try {
+                Add(entity, component);
+                FinishCreated(entity, depth);
+            } finally {
+                EndNotify(depth);
+            }
+            return entity;
+        }
+
+        // OnEntityCreated of an entity whose creation is notification `depth` (-1: none was begun,
+        // there were no world listeners then).
+        private void FinishCreated(Entity entity, int depth) {
+            if (depth < 0) {
+                DispatchEntityCreated(entity);
+            } else if (_dispatch && IsAlive(entity)) {
+                NotifyWorld(depth, NotifyCreated, false);
+            }
         }
 
         /// <summary>
@@ -1012,7 +1463,9 @@ namespace KenseiECS {
         /// (Has, Get). A listener that calls <see cref="Clear"/> ends the destroy: Clear has
         /// already removed everything and released the slot.
         /// If a listener or AutoReset throws, the slot is still released, but
-        /// components not yet removed stay orphaned in their pools and filters.
+        /// components not yet removed stay orphaned in their pools; the slot leaves
+        /// every filter and group and is not reused until <see cref="Clear"/>, which
+        /// removes the orphans.
         /// </summary>
         public void DestroyEntity(Entity entity) {
             if (!IsAlive(entity)) {
@@ -1153,15 +1606,20 @@ namespace KenseiECS {
 #if KENSEI_DEBUG
             _names.Remove(idx);
 #endif
+            bool orphaned = false;
             if (!drained) {
                 _componentCounts[idx] = 0;
                 for (int w = 0; w < _maskWordCount; w++) {
                     ref ulong word = ref _componentMasks[w][idx];
                     if (word != 0) {
                         // The components of these bits stay in their pools: see _orphans.
-                        _orphans = true;
+                        orphaned = true;
                         word = 0;
                     }
+                }
+                if (orphaned) {
+                    _orphans = true;
+                    LeaveFiltersAndGroups(idx);
                 }
             }
             var usedWords = _usedWords;
@@ -1170,6 +1628,13 @@ namespace KenseiECS {
             }
             _aliveCount--;
             _releases++;
+            if (orphaned) {
+                // The slot does not go back to the free list until Clear: a new entity in it would meet
+                // the orphans (an Add of one of their types throws "already has", and a pool's Has,
+                // which an owning group checks, would see them as the new entity's).
+                KeepSlot(idx);
+                return;
+            }
 
             int free = _freeCount;
             var freeIndices = _freeIndices;
@@ -1178,6 +1643,23 @@ namespace KenseiECS {
             }
             freeIndices[free] = idx;
             _freeCount = free + 1;
+        }
+
+        // The released slot of an interrupted destroy whose components stay orphaned in their pools: it
+        // has no entity and no bit, so it leaves every filter it is still in and every owning group
+        // (a group would otherwise count it as a member while every owned component is there),
+        // without notifying anyone, as SettleAfterListenerThrew settles filters. Only on that path.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void LeaveFiltersAndGroups(int idx) {
+            for (int i = 0; i < _allFilters.Count; i++) {
+                var filter = _allFilters[i];
+                if (filter.Contains(idx)) {
+                    filter.SetMemberQuietly(idx, false);
+                }
+            }
+            for (int i = 0; i < _groups.Count; i++) {
+                _groups[i].OnRemoving(idx);
+            }
         }
 
         // Out of ReleaseSlot: on IL2CPP the Array.Resize call would add a metadata initialization
@@ -1231,9 +1713,15 @@ namespace KenseiECS {
         /// keeps what it got. A source with no components left (inside the removal of its last
         /// component: an IWorldEventListener.OnComponentRemoved or an IFilterListener.OnEntityRemoved
         /// of it, which runs before the auto-destroy) is not copied: CopyEntity returns Entity.Null
-        /// and creates nothing, in every build.
+        /// and creates nothing, in every build. If an AutoCopy or a listener of a copied component
+        /// throws, the copy is destroyed (world listeners hear nothing of it) and the exception is rethrown.
         /// </summary>
         public Entity CopyEntity(Entity source) {
+            // The world listeners still to be told of a removal of the slot handed out next are told first
+            // (see CreateEntityNotified): one of them may destroy the source, which is checked after them.
+            if (_dispatch) {
+                FinishRemovalsOfNextSlot();
+            }
             if (!IsAlive(source)) {
 #if KENSEI_DEBUG
                 throw new InvalidOperationException(
@@ -1248,7 +1736,63 @@ namespace KenseiECS {
                 return Entity.Null;
             }
 
+            // With world listeners the copy is a notification from the start, as in CreateEntity.
+            // No user code ran since the removals were finished: the next slot has none left.
+            if (_dispatch) {
+                return CopyEntityNotifying(source);
+            }
             var copy = CreateEntityInternal();
+            var outer = _unannounced;
+            int outerDepth = _unannouncedDepth;
+            BeginUnannounced(copy, outer);
+            CopyComponents(source, copy);
+            EndUnannounced(outer, outerDepth);
+            // A listener of a copied component may have subscribed the first world listener.
+            DispatchEntityCreated(copy);
+            return copy;
+        }
+
+        // CopyEntity with world listeners: the copy is a notification from the start, as in CreateEntity.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private Entity CopyEntityNotifying(Entity source) {
+            var copy = CreateEntityInternal();
+            int depth = BeginNotify(copy.Index, LifecycleKey, NotifyCreated);
+            try {
+                CopyComponents(source, copy);
+                FinishCreated(copy, depth);
+            } finally {
+                EndNotify(depth);
+            }
+            return copy;
+        }
+
+        // The components of CopyEntity. When AutoCopy or a listener throws, the copy is destroyed before
+        // the exception leaves: the caller never gets its handle, so a copy left with some components,
+        // or none, would be an entity nothing can reach (with none, one that no filter sees and nothing
+        // destroys). Destroyed inside its own creation, it is never announced to world listeners.
+        private void CopyComponents(Entity source, Entity copy) {
+            try {
+                CopyEachComponent(source, copy);
+            } catch {
+                DestroyFailedCopy(copy);
+                throw;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void DestroyFailedCopy(Entity copy) {
+            if (!IsAlive(copy)) {
+                return;
+            }
+            try {
+                DestroyEntityInternal(copy.Index);
+            } catch {
+                // The exception of the copy is the one CopyEntity reports.
+            }
+        }
+
+        // The components of CopyEntity, until a listener destroys the copy or the source.
+        private void CopyEachComponent(Entity source, Entity copy) {
             int srcIdx = source.Index;
             int dstIdx = copy.Index;
 
@@ -1268,8 +1812,7 @@ namespace KenseiECS {
                     // source (by handle: an entity it created may have taken the freed slot), stop.
                     if (_releases != releases) {
                         if (!IsAlive(copy) || !IsAlive(source)) {
-                            DispatchEntityCreated(copy);
-                            return copy;
+                            return;
                         }
                         releases = _releases;
                     }
@@ -1280,9 +1823,6 @@ namespace KenseiECS {
                 masks = _componentMasks;
                 words = _maskWordCount;
             }
-
-            DispatchEntityCreated(copy);
-            return copy;
         }
 
         /// <summary>
@@ -1403,6 +1943,17 @@ namespace KenseiECS {
             }
 
             return (maskWord[entity.Index] & (1UL << (typeIdx & 63))) != 0;
+        }
+
+        // A live entity has the component (snapshot save: not a dying entity's, not an orphan).
+        internal bool HoldsComponent(int entityIndex, int typeIndex) {
+            return (uint)entityIndex < (uint)_nextIndex && _alive[entityIndex] && HasComponentBit(entityIndex, typeIndex);
+        }
+
+        // The slot's mask has the type's bit: the world counts the component as its entity's.
+        internal bool HasComponentBit(int entityIndex, int typeIndex) {
+            int word = typeIndex >> 6;
+            return word < _maskWordCount && (_componentMasks[word][entityIndex] & (1UL << (typeIndex & 63))) != 0;
         }
 
         /// <summary>
@@ -1820,26 +2371,89 @@ namespace KenseiECS {
         }
 
         // OnComponentAdded when filter or world listeners may run.
+        // With world listeners the Add is a notification of the slot and the type from the start
+        // (BeginNotify), before the filters are updated: a filter listener that removes the
+        // component again, or destroys the entity, tells no world listener of that removal (none has
+        // heard of the Add yet), and the world listeners then hear of neither.
         [MethodImpl(MethodImplOptions.NoInlining)]
         private int OnComponentAddedNotifying(TypeFilters typeFilters, int entityIndex, int typeIndex) {
             // Read before any listener runs: a listener may destroy the entity and let a new one
             // take the slot, which only the generation tells apart.
             int generation = _generations[entityIndex];
-            bool ran = typeFilters != null && UpdateFiltersOnAdd(typeFilters, entityIndex, typeIndex, generation);
-            if (ran && !StillHas(entityIndex, typeIndex, generation)) {
-                // The filter listener's Remove has already dispatched OnComponentRemoved: an
-                // OnComponentAdded after it would report a component the entity no longer has.
-                return AddedLost;
+            if (!_dispatch) {
+                bool ran = typeFilters != null && UpdateFiltersOnAdd(typeFilters, entityIndex, typeIndex, generation);
+                if (ran && !StillHas(entityIndex, typeIndex, generation)) {
+                    return AddedLost;
+                }
+                // A world listener that a filter listener subscribed meanwhile is not told of this
+                // Add: it happened before the listener subscribed (see NotifyWorld).
+                return ran ? AddedKept : AddedQuietly;
             }
 
-            if (_dispatch) {
-                var listeners = _eventListeners;
-                for (int i = 0; i < listeners.Length; i++) {
-                    listeners[i].OnComponentAdded(entityIndex, typeIndex);
+            var listeners = _eventListeners;
+            if (listeners.Length == 1 && (typeFilters == null || typeFilters.Listening == 0)
+                && !NotifyOpen(entityIndex, typeIndex, generation)) {
+                // One world listener, no filter listener of the type and no notification of the
+                // entity's component in progress: nothing runs before the listener, and a change
+                // nested in its call has nothing to be limited to (it has heard of this one), so no
+                // notification is kept (see NotifyWorld).
+                if (typeFilters != null) {
+                    UpdateFiltersOnAddQuietly(typeFilters, entityIndex);
                 }
+                listeners[0].OnComponentAdded(entityIndex, typeIndex);
                 return StillHas(entityIndex, typeIndex, generation) ? AddedKept : AddedLost;
             }
-            return ran ? AddedKept : AddedQuietly;
+
+            int depth = BeginNotify(entityIndex, typeIndex, NotifyAdded);
+            try {
+                bool ran = typeFilters != null && UpdateFiltersOnAdd(typeFilters, entityIndex, typeIndex, generation);
+                // A filter listener may have unsubscribed every world listener.
+                if (_dispatch) {
+                    NotifyWorld(depth, NotifyAdded, !ran);
+                }
+            } finally {
+                EndNotify(depth);
+            }
+            return StillHas(entityIndex, typeIndex, generation) ? AddedKept : AddedLost;
+        }
+
+        // A filter or world listener threw in the middle of an Add or Remove on the slot's entity (called
+        // by the dispatch that caught the exception, before it lets it go on; under KENSEI_DEBUG also
+        // by a filter about to report a removal that breaks a running loop, see
+        // Filter.ReportRemovalDuringIteration). The pool, the mask and the
+        // count already hold the change; the filters the update had not reached do not, and an entity
+        // that lost its last component is still alive. Both are settled here from the state of the slot,
+        // without notifying anyone: the exception ends the notifications of that change, and the world
+        // it leaves is consistent. No handler sits in the Add and Remove paths themselves; the price is
+        // a pass over every filter of the world, paid only when a listener throws.
+        // A live entity is in exactly the filters it matches. A slot whose entity is being destroyed
+        // (or was, by the listener) only leaves the filters it no longer matches and enters none, as in
+        // UpdateFiltersOfDying; it leaves the others as the destroy removes its components.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal void SettleAfterListenerThrew(int entityIndex) {
+            if (IsDestroyed) {
+                // The listener destroyed the world before it threw.
+                return;
+            }
+            bool alive = _alive[entityIndex];
+            for (int i = 0; i < _allFilters.Count; i++) {
+                var filter = _allFilters[i];
+                bool matches = EntityMatchesFilter(filter, entityIndex);
+                if (matches != filter.Contains(entityIndex) && (alive || !matches)) {
+                    filter.SetMemberQuietly(entityIndex, matches);
+                }
+            }
+            // The auto-destroy of a Remove that took the last component. It is a change of its own and
+            // reports OnEntityDestroyed. A world listener that throws there as well does not replace
+            // the exception on its way out, the first one: the entity is destroyed all the same
+            // (DestroyEntityInternal releases the slot in a finally), and its exception is dropped.
+            if (alive && _componentCounts[entityIndex] == 0) {
+                try {
+                    DestroyEntityInternal(entityIndex);
+                } catch {
+                    // The exception that brought the world here is the one reported.
+                }
+            }
         }
 
         // Adding T moves the entity into Inc/Any filters of T and out of its Exc filters. A filter
@@ -1964,16 +2578,12 @@ namespace KenseiECS {
                 return;
             }
 
-            // A filter listener may subscribe the first world listener. Like one subscribed during an
-            // Add, it gets this removal.
-            int generation = _generations[entityIndex];
+            // A world listener that a filter listener subscribes meanwhile is not told of this removal:
+            // it happened before the listener subscribed (see NotifyWorld).
             if (alive) {
                 UpdateFiltersOnRemove(typeFilters, entityIndex, typeIndex);
             } else {
                 UpdateFiltersOfDying(typeFilters, entityIndex, typeIndex);
-            }
-            if (generation != 0 && _dispatch) {
-                DispatchRemovedAfterFilters(entityIndex, typeIndex, generation);
             }
 
             // A filter listener may have changed the entity (re-added components, destroyed it) or
@@ -1983,26 +2593,11 @@ namespace KenseiECS {
             }
         }
 
-        // OnComponentRemoved for world listeners that a filter listener of this removal subscribed:
-        // the same checks as in OnComponentRemovedNotifying.
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private void DispatchRemovedAfterFilters(int entityIndex, int typeIndex, int generation) {
-            if (_generations[entityIndex] != generation
-                || (_componentMasks[typeIndex >> 6][entityIndex] & (1UL << (typeIndex & 63))) != 0) {
-                return;
-            }
-            var listeners = _eventListeners;
-            for (int i = 0; i < listeners.Length; i++) {
-                listeners[i].OnComponentRemoved(entityIndex, typeIndex);
-            }
-        }
 
-        // OnComponentRemoved when world listeners are dispatched to. A filter listener may add the
-        // component back, whose Add tells the world listeners, or destroy the entity and let a new one
-        // take the slot (another generation; so does a Clear, which fires no events): a removal
-        // reported after that would contradict what they were told, or name a component the new
-        // entity never had, so it is left out. Without filter listeners on this type nothing runs
-        // between the removal and the dispatch.
+        // OnComponentRemoved when world listeners are dispatched to. As in OnComponentAddedNotifying
+        // the removal is a notification from the start, before the filters are updated: a filter
+        // listener that adds the component back tells no world listener of that Add, and the world
+        // listeners then hear of neither.
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void OnComponentRemovedNotifying(int entityIndex, int typeIndex) {
             bool alive = _alive[entityIndex];
@@ -2017,27 +2612,45 @@ namespace KenseiECS {
                 typeFilters = table[typeIndex];
             }
 
-            // Read before any filter listener runs; 0 (no slot has it) when none can run.
-            int generation = 0;
-            if (typeFilters != null) {
-                if (typeFilters.Listening != 0) {
-                    generation = _generations[entityIndex];
+            // Without filter listeners no user code runs before the world listeners.
+            bool quiet = typeFilters == null || typeFilters.Listening == 0;
+            var listeners = _eventListeners;
+            if (quiet && listeners.Length == 1 && !NotifyOpen(entityIndex, typeIndex, _generations[entityIndex])) {
+                // As in OnComponentAddedNotifying: one world listener, nothing to keep.
+                if (typeFilters != null) {
+                    if (alive) {
+                        UpdateFiltersOnRemoveQuietly(typeFilters, entityIndex);
+                    } else {
+                        UpdateFiltersOfDying(typeFilters, entityIndex, typeIndex);
+                    }
                 }
-                if (alive) {
-                    UpdateFiltersOnRemove(typeFilters, entityIndex, typeIndex);
-                } else {
-                    UpdateFiltersOfDying(typeFilters, entityIndex, typeIndex);
+                try {
+                    listeners[0].OnComponentRemoved(entityIndex, typeIndex);
+                } catch {
+                    SettleAfterListenerThrew(entityIndex);
+                    throw;
                 }
+                if (_componentCounts[entityIndex] == 0 && _alive[entityIndex]) {
+                    DestroyEntityInternal(entityIndex);
+                }
+                return;
             }
 
-            if (generation == 0
-                || (_generations[entityIndex] == generation
-                    && (_componentMasks[typeIndex >> 6][entityIndex] & (1UL << (typeIndex & 63))) == 0)) {
-                // A filter listener may have unsubscribed every world listener: the array is empty then.
-                var listeners = _eventListeners;
-                for (int i = 0; i < listeners.Length; i++) {
-                    listeners[i].OnComponentRemoved(entityIndex, typeIndex);
+            int depth = BeginNotify(entityIndex, typeIndex, NotifyRemoved);
+            try {
+                if (typeFilters != null) {
+                    if (alive) {
+                        UpdateFiltersOnRemove(typeFilters, entityIndex, typeIndex);
+                    } else {
+                        UpdateFiltersOfDying(typeFilters, entityIndex, typeIndex);
+                    }
                 }
+                // A filter listener may have unsubscribed every world listener.
+                if (_dispatch) {
+                    NotifyWorld(depth, NotifyRemoved, quiet);
+                }
+            } finally {
+                EndNotify(depth);
             }
 
             if (_componentCounts[entityIndex] == 0 && _alive[entityIndex]) {
@@ -2150,8 +2763,17 @@ namespace KenseiECS {
                 return;
             }
             var listeners = _eventListeners;
-            for (int i = 0; i < listeners.Length; i++) {
-                listeners[i].OnEntityCreated(entity.Index);
+            if (listeners.Length == 1 && !NotifyOpen(entity.Index, LifecycleKey, entity.Generation)) {
+                // One listener and no notification of the entity in progress: nothing to keep (see
+                // NotifyWorld).
+                listeners[0].OnEntityCreated(entity.Index);
+                return;
+            }
+            int depth = BeginNotify(entity.Index, LifecycleKey, NotifyCreated);
+            try {
+                NotifyWorld(depth, NotifyCreated, true);
+            } finally {
+                EndNotify(depth);
             }
         }
 
@@ -2164,10 +2786,309 @@ namespace KenseiECS {
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void NotifyEntityDestroyed(int entityIndex) {
-            var listeners = _eventListeners;
-            for (int i = 0; i < listeners.Length; i++) {
-                listeners[i].OnEntityDestroyed(entityIndex);
+            if (_unannounced.Generation != 0 && Unannounced(entityIndex)) {
+                // Destroyed while CreateEntity or CopyEntity made it, with no world listener when it began:
+                // a listener subscribed since never heard of the entity (no OnEntityCreated follows), so it
+                // is not told of its destroy either.
+                return;
             }
+            var listeners = _eventListeners;
+            if (listeners.Length == 1 && !NotifyOpen(entityIndex, LifecycleKey, _generations[entityIndex])) {
+                // One listener and no notification of the entity in progress (its creation, for one):
+                // nothing to keep (see NotifyWorld).
+                listeners[0].OnEntityDestroyed(entityIndex);
+                return;
+            }
+            int depth = BeginNotify(entityIndex, LifecycleKey, NotifyDestroyed);
+            try {
+                NotifyWorld(depth, NotifyDestroyed, true);
+            } finally {
+                EndNotify(depth);
+            }
+        }
+
+        // Starts a world listener notification about the slot's entity and the key (see NotifyFrame);
+        // the caller ends it with EndNotify, also when an exception leaves (a finally).
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int BeginNotify(int slot, int key, int kind) {
+            int depth = _notifyDepth;
+            var frames = _notify;
+            if (depth == frames.Length) {
+                frames = GrowNotify();
+            }
+            ref var frame = ref frames[depth];
+            frame.Slot = slot;
+            frame.Generation = _generations[slot];
+            frame.Key = key;
+            frame.Kind = kind;
+            frame.Told = -1;
+            frame.Last = -2;
+            _notifyDepth = depth + 1;
+            return depth;
+        }
+
+        // The listeners a notification tells once the listeners changed since it began (or since the
+        // one it is nested in began): of `heard` (positions up to `told`) the ones still subscribed,
+        // in that order, then the ones of `mine` (the array when this change happened) that are not
+        // in `before` (the array when the outer change happened) and are still subscribed: they
+        // subscribed after the outer change, while the entity was as the outer change left it, so
+        // this change is news to them, unless they heard of the outer one (an OnEntityCreated goes to
+        // the listeners subscribed when it is sent). A listener subscribed after this change happened
+        // hears it not.
+        // Allocates; only after a listener subscribed or unsubscribed during a notification.
+        // `listed`: the last position of `heard` whose listeners are not news to (normally `told`; for an
+        // entity's lifecycle every listener the creation is sent to).
+        private static IWorldEventListener[] Join(IWorldEventListener[] heard, int told, IWorldEventListener[] current,
+            IWorldEventListener[] mine, IWorldEventListener[] before, int listed) {
+            var joined = new IWorldEventListener[told + 1 + mine.Length];
+            int count = 0;
+            for (int i = 0; i <= told; i++) {
+                if (Array.IndexOf(current, heard[i]) >= 0) {
+                    joined[count++] = heard[i];
+                }
+            }
+            if (before != null) {
+                for (int i = 0; i < mine.Length; i++) {
+                    if (Array.IndexOf(before, mine[i]) < 0 && Array.IndexOf(current, mine[i]) >= 0
+                        && Array.IndexOf(heard, mine[i], 0, listed + 1) < 0) {
+                        joined[count++] = mine[i];
+                    }
+                }
+            }
+            Array.Resize(ref joined, count);
+            return joined;
+        }
+
+        // A notification that a component of the slot's entity was removed has listeners left to tell.
+        // The slot is free here, so its generation is still the old entity's.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool RemovalOpen(int slot) {
+            var frames = _notify;
+            int generation = _generations[slot];
+            for (int f = _notifyDepth - 1; f >= 0; f--) {
+                ref var frame = ref frames[f];
+                if (frame.Slot == slot && frame.Kind == NotifyRemoved && frame.Generation == generation
+                    && (frame.Last == -2 || frame.Told < frame.Last)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Tells the listeners left of every open removal notification of the slot's old entity (see
+        // CreateEntityNotified), innermost first, as each would have gone on. The notifications are
+        // then over: once the slot holds the new entity, their own loops stop (ChangeHolds).
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void FinishRemovalsOfSlot(int slot) {
+            int generation = _generations[slot];
+            for (int f = _notifyDepth - 1; f >= 0; f--) {
+                var frames = _notify;
+                if (f >= _notifyDepth || frames[f].Slot != slot || frames[f].Kind != NotifyRemoved || frames[f].Generation != generation) {
+                    continue;
+                }
+                int last = frames[f].Last == -2 ? ResolveNotify(f, NotifyRemoved) : frames[f].Last;
+                var listeners = frames[f].Listeners ?? frames[f].Base ?? _eventListeners;
+                int key = frames[f].Key;
+                while (true) {
+                    // Re-read after every callback: a nested notification may grow the array, a listener
+                    // may create the entity that takes the slot (its CreateEntity finishes this first).
+                    frames = _notify;
+                    if (f >= _notifyDepth || _generations[slot] != generation) {
+                        break;
+                    }
+                    int i = frames[f].Told + 1;
+                    if (i > last) {
+                        break;
+                    }
+                    frames[f].Told = i;
+                    listeners[i].OnComponentRemoved(slot, key);
+                }
+            }
+        }
+
+        // A notification of the entity (slot and generation) and the key is in progress.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool NotifyOpen(int slot, int key, int generation) {
+            var frames = _notify;
+            for (int f = _notifyDepth - 1; f >= 0; f--) {
+                if (frames[f].Slot == slot && frames[f].Key == key && frames[f].Generation == generation) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Also drops the notifications above it that an exception left open.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void EndNotify(int depth) {
+            ref var frame = ref _notify[depth];
+            frame.Base = null;
+            frame.Listeners = null;
+            _notifyDepth = depth;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private NotifyFrame[] GrowNotify() {
+            Array.Resize(ref _notify, _notify == null ? 4 : _notify.Length * 2);
+            return _notify;
+        }
+
+        // Tells the world listeners of notification `depth` (kind: NotifyAdded, NotifyRemoved,
+        // NotifyCreated, NotifyDestroyed) about its change, stopping as soon as the change is undone.
+        // `settled`: no user code ran since the change, so it holds for the first listener.
+        //
+        // A listener may undo the change it is told about: remove the component it is told was added,
+        // add back the one it is told was removed, destroy the entity it is told was created. The
+        // change that undoes it is nested in this notification, and so is a change of the same slot
+        // and key made from any callback further in (a listener of another entity's change, a filter
+        // listener). Every listener has to hear the changes of a slot and key alternately, and the
+        // last one it hears has to match the world. So a nested notification goes only to the
+        // listeners that have heard of the one it is nested in (positions 0 to its Told; none while
+        // it updates the filters), in the same order, and the outer one goes on only while its
+        // change holds: if the nested change undid it, the listeners after the current one have
+        // heard of neither, which matches the world. A notification about another entity, or
+        // another key, goes to every listener.
+        // With one listener and no notification of the entity and key in progress, the callers keep no
+        // notification: a nested one would be limited to that listener, which is every listener, and
+        // the outer one has no listener after it to stop for. A listener subscribed in the meantime
+        // hears the nested change, which happened after it subscribed, as below.
+        // The entity is the slot and its generation. A listener that destroys the entity and creates
+        // another in its slot does not cut the old entity's removal short: before the slot is handed
+        // out, CreateEntityNotified (FinishRemovalsOfSlot) tells the listeners not told yet of that
+        // removal, so every listener hears the old entity's change before the new entity's events.
+        // A listener hears the changes that happen after it subscribed: a listener subscribed after a
+        // change happened is not told of it, one subscribed after an outer change and before a
+        // nested one is told of the nested one (Join); one that unsubscribed is told of nothing more.
+        //
+        // If a listener of a removal throws, the removal is finished before the exception goes on:
+        // the entity that lost its last component is destroyed (SettleAfterListenerThrew).
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void NotifyWorld(int depth, int kind, bool settled) {
+            var frames = _notify;
+            int first = 0;
+            int last;
+            IWorldEventListener[] listeners;
+            if (frames[depth].Last == -2) {
+                last = ResolveNotify(depth, kind);
+                listeners = frames[depth].Listeners ?? _eventListeners;
+            } else {
+                // A removal FinishRemovalsOfSlot has told (some of) the listeners of already, before the
+                // filter update that runs before it here was over: go on after them.
+                last = frames[depth].Last;
+                listeners = frames[depth].Listeners ?? frames[depth].Base ?? _eventListeners;
+                first = frames[depth].Told + 1;
+                settled = false;
+            }
+            int slot = frames[depth].Slot;
+            int generation = frames[depth].Generation;
+            int key = frames[depth].Key;
+
+            try {
+                for (int i = first; i <= last; i++) {
+                    // FinishRemovalsOfSlot, run by a listener's CreateEntity, may have told the rest.
+                    if (i <= _notify[depth].Told) {
+                        continue;
+                    }
+                    if ((i != 0 || !settled) && !ChangeHolds(slot, generation, key, kind)) {
+                        return;
+                    }
+                    var listener = listeners[i];
+                    _notify[depth].Told = i;
+                    switch (kind) {
+                        case NotifyAdded:
+                            listener.OnComponentAdded(slot, key);
+                            break;
+                        case NotifyRemoved:
+                            listener.OnComponentRemoved(slot, key);
+                            break;
+                        case NotifyCreated:
+                            listener.OnEntityCreated(slot);
+                            break;
+                        default:
+                            listener.OnEntityDestroyed(slot);
+                            break;
+                    }
+                }
+            } catch {
+                if (kind == NotifyRemoved) {
+                    EndNotify(depth);
+                    SettleAfterListenerThrew(slot);
+                }
+                throw;
+            }
+        }
+
+        // Chooses the listeners notification `depth` tells (see NotifyWorld) and returns the position of
+        // the last one. Frame.Listeners is set when they are not the current array.
+        private int ResolveNotify(int depth, int kind) {
+            var frames = _notify;
+            int slot = frames[depth].Slot;
+            int generation = frames[depth].Generation;
+            int key = frames[depth].Key;
+            var current = _eventListeners;
+            // The array when this change happened; null: the current one.
+            var mine = frames[depth].Base;
+            IWorldEventListener[] listeners = null;
+            int last = -2;
+            for (int f = depth - 1; f >= 0; f--) {
+                ref var outer = ref frames[f];
+                if (outer.Slot == slot && outer.Key == key && outer.Generation == generation) {
+                    var outerBase = outer.Base;
+                    var heard = outer.Listeners ?? outerBase;
+                    if (heard == null && mine == null) {
+                        // Nothing changed since the outer change: the prefix of the current array.
+                        last = outer.Told;
+                    } else {
+                        // Of an entity's lifecycle the outer notification is its creation, and its
+                        // OnEntityCreated goes to the listeners subscribed when it is sent. A listener that
+                        // is to hear it but has not yet, or that subscribed before it was sent, is not told
+                        // of the destroy that undoes it: it will never hear of the creation. One subscribed
+                        // while it is sent is told, as of any destroy after it subscribed.
+                        if (key == LifecycleKey) {
+                            listeners = outer.Last == -2
+                                ? Join(heard ?? current, outer.Told, current, mine ?? current, null, -1)
+                                : Join(heard ?? current, outer.Told, current, mine ?? current, outerBase ?? current, outer.Last);
+                        } else {
+                            listeners = Join(heard ?? current, outer.Told, current, mine ?? current, outerBase ?? current, outer.Told);
+                        }
+                    }
+                    break;
+                }
+            }
+            if (last == -2 && listeners == null) {
+                // OnEntityCreated goes to the listeners subscribed when it is sent, also to one that a
+                // listener of the new entity's components subscribed while they were added: the entity
+                // is news to it, as it is without a notification begun before (DispatchEntityCreated).
+                if (mine == null) {
+                    last = current.Length - 1;
+                } else if (kind == NotifyCreated) {
+                    listeners = current;
+                } else {
+                    // Some listeners changed since the change: the ones of then still subscribed.
+                    listeners = Join(mine, mine.Length - 1, current, mine, null, -1);
+                }
+            }
+            if (listeners != null) {
+                frames[depth].Listeners = listeners;
+                last = listeners.Length - 1;
+            }
+            frames[depth].Last = last;
+            return last;
+        }
+
+        // The change of a notification still holds: the slot holds the same entity, and it has (or
+        // lacks) the component, or is alive (or dead). False once the world was destroyed.
+        private bool ChangeHolds(int slot, int generation, int key, int kind) {
+            var generations = _generations;
+            if (generations == null || generations[slot] != generation) {
+                return false;
+            }
+            if (key == LifecycleKey) {
+                var alive = _alive;
+                return alive != null && alive[slot] == (kind == NotifyCreated);
+            }
+            var masks = _componentMasks;
+            return masks != null && ((masks[key >> 6][slot] & (1UL << (key & 63))) != 0) == (kind == NotifyAdded);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

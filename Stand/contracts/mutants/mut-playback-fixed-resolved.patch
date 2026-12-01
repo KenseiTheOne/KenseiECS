@@ -1,0 +1,22 @@
+Mutant: mut-playback-fixed-resolved
+Kind: bug
+Since: 2.5.0
+Version-note: rolls back a fix of 2.5.0 (CHANGELOG [Unreleased]); 2.4.0 and older trees have the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.4.0 (review of the core)
+Configs: rel, dbg
+Expect: known RV6 found
+Expect: defect playback:recorded-during-playback repro-verified
+Why: Playback keeps the table of created entities at the size it had when Playback started: the entities created by commands a listener records during it overflow it (IndexOutOfRangeException at the 17th)
+
+diff --git a/KenseiECS/Core/CommandBuffer.cs b/KenseiECS/Core/CommandBuffer.cs
+--- a/KenseiECS/Core/CommandBuffer.cs
++++ b/KenseiECS/Core/CommandBuffer.cs
+@@ -146,7 +146,7 @@
+                         target = _stores[cmd.TypeIndex].Create(world, cmd.PayloadIndex);
+                         // _resolved was sized for the entities recorded before Playback; a listener
+                         // may have recorded more since.
+-                        if (pendingId >= _resolved.Length) {
++                        if (pendingId < 0) {
+                             GrowResolved(pendingId + 1);
+                         }
+                         _resolved[pendingId] = target;

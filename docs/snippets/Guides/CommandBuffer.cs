@@ -5,6 +5,7 @@ namespace Docs.Snippets.CommandBuffer {
     struct Target : IComponent { }
     struct Explosion : IComponent { public float Radius; }
     struct DamageEvent : IComponent { public int Value; }
+    struct Hit { public int Damage; }
 
     // #region collisions
     partial class CollisionSystem : IInitSystem, IRunSystem {
@@ -22,8 +23,9 @@ namespace Docs.Snippets.CommandBuffer {
                 foreach (int t in _targets) {
                     if (Hits(e, t)) {
                         _buffer.DestroyEntity(world.GetEntity(e));
-                        // Set, not Add: another projectile may hit the same target this frame
-                        _buffer.Set(world.GetEntity(t), new DamageEvent { Value = 10 });
+                        // An event, not a buffered component: every projectile that hits this
+                        // target in the frame adds its own Hit (Set would keep only the last one)
+                        world.AddEvent(world.GetEntity(t), new Hit { Damage = 10 });
                         break;   // a projectile hits one target and is destroyed once
                     }
                 }

@@ -1,7 +1,8 @@
 Mutant: mut-create-after-destroy-230
 Kind: bug
 Since: 2.3.0
-Version-note: the 2.3.0 CreateEntityInternal; mut-create-after-destroy is the same mutant for 2.2.2 and older
+Until: 2.3.1
+Version-note: the CreateEntityInternal of 2.3.0 and 2.3.1 (2.4.0 rewrote the lines around the slot claim, mut-create-after-destroy-240 is the same mutant there); mut-create-after-destroy is the same mutant for 2.2.2 and older
 Class: revert of a 2.2.1 fix (G1)
 Configs: rel
 Expect: known G1 found

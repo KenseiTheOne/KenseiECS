@@ -16,7 +16,9 @@ public void Run(World world) {
 }
 ```
 
-Do not write `if (!state.WaveActive) return;` or poll flags every frame. The systems that change the condition add and remove the tag; a one-time reaction is a [one-frame component](https://kenseitheone.github.io/KenseiECS/guides/one-frame). `Exc<...>` expresses "not in this state".
+Do not write `if (!state.WaveActive) return;` or poll flags every frame. The systems that change the condition add and remove the tag; a one-time reaction is a [one-frame component](https://kenseitheone.github.io/KenseiECS/guides/one-frame). `Exc<...>` expresses "not in this state", next to an `Inc` or `Any`: a filter with only `Exc` throws when it is built.
+
+Pausing a whole phase (a pause menu, a level-up screen) is the runner's job, not an `if` in each system: switch the phase or group off with `SetActive(false)` on its `SystemsRunner` (or `SetActive(name, false)` on the parent) and its `Run` runs no systems until it is switched back on.
 
 ## 2. Components are data; systems do the work
 
@@ -41,7 +43,7 @@ Who sees the event depends on where the cleanup is, so decide it when you add an
 - `DelHere<T>()` removes it at that point of the pipeline. An event created after the point lives until the point in the next frame, so the systems before the producer see it then, one frame late.
 - An event created outside that `Run` (a Unity callback, another phase such as `fixed` or `late`) lives until the next cleanup, usually into the next frame.
 
-For several events on one entity in a frame use `EventBuffer<T>` with `world.AddEvent`.
+For several events on one entity in a frame (two hits on one target) use `EventBuffer<T>` with `world.AddEvent`: a second `world.Add` of the same component throws, and `CommandBuffer.Set` keeps only the last value. Register `OneFrame<EventBuffer<T>>()` for the buffer as well: without a cleanup the events stay, are read again every frame, and no build reports it.
 
 ## 4. Views are called directly by a system
 
@@ -55,7 +57,9 @@ for (int i = 0; listeners != null && i < listeners.Count; i++) {
 }
 ```
 
-Walk such a `List<T>` with `for`: `foreach` over it allocates nothing either, but under IL2CPP its enumerator of a list of interfaces runs through shared generic code and costs 1.5 to 3 times as much. A callback must not change the list it is called from (no subscribing or unsubscribing on that entity, no removing the component, no destroying the entity). To leave from inside a callback, call `world.UnsubscribeLater<IListener>(entity, this)` with the listener type given explicitly; it applies at the end of the tick. `Listeners<T>.Invoke`, `Add` and `Remove` are obsolete.
+Walk such a `List<T>` with `for`: `foreach` over it allocates nothing either, but under IL2CPP its enumerator of a list of interfaces runs through shared generic code and costs 1.5 to 3 times as much. A callback must not change the list it is called from (no subscribing or unsubscribing on that entity, no removing the component, no destroying the entity). To leave from inside a callback, call `world.UnsubscribeLater<IListener>(entity, this)`; it applies at the end of the tick. `Listeners<T>.Invoke`, `Add` and `Remove` are obsolete.
+
+Always write the listener interface in `Subscribe`, `Unsubscribe`, `UnsubscribeLater` and `CreateWithListener`. `world.Subscribe(entity, view)` compiles, but C# infers the view's own class: the view lands in a `Listeners<ViewClass>` that no system reads and is never called, and no build reports it.
 
 ## 5. Store `Entity`, never an `int` index
 

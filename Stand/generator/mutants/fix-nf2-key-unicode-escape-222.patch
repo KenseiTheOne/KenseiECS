@@ -1,7 +1,8 @@
 Mutant: fix-nf2-key-unicode-escape-222
 Kind: fix
 Since: 2.2.2
-Version-note: the 2.2.2 generator, which fixed NF2 itself (SymbolDisplay.FormatLiteral); fix-nf2-key-escape emulates that fix on 2.2.1 and older
+Until: 2.4.0
+Version-note: the generator of 2.2.2 to 2.4.0, which fixed NF2 itself (SymbolDisplay.FormatLiteral); fix-nf2-key-escape emulates that fix on 2.2.1 and older, and fix-nf2-key-unicode-escape-250 is this mutant for 2.5.0, which checks the kind of the key constant first
 Removes: NF2
 Why: Another correct form of the [Shared] key literal (a check against false defects, not a proposal for the package): every control, non-ASCII, quote and backslash character as a \uXXXX escape instead of SymbolDisplay.FormatLiteral. The key is the same string, so nothing may appear (NF2 stays absent).
 

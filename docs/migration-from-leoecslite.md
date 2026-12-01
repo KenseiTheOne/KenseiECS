@@ -132,7 +132,7 @@ KenseiECS applies changes immediately and iterates in reverse over a swap-remove
 
 <<< @/snippets/Reference/Migration.cs#deferred-changes{csharp}
 
-Keep one `CommandBuffer` per system; it allocates nothing after the first frame.
+Keep one `CommandBuffer` per system; it allocates nothing after the first frame. Two projectiles can hit one target in a frame, so the hits are not a component written once: the Lite side adds the damage up by hand, and the KenseiECS side appends each hit to the target's `EventBuffer<Hit>` with [`world.AddEvent`](guides/one-frame.md#several-events-per-entity-per-frame) (register `OneFrame<EventBuffer<Hit>>()` on the runner).
 
 ### `Remove` of a missing component is a no-op, `Add` of a duplicate throws
 
@@ -228,7 +228,7 @@ Lite core has no save/load. `WorldSerializer.Save(world, stream)` writes every a
 
 <<< @/snippets/Reference/Migration.cs#di{csharp}
 
-Differences: the fields are the real `Filter`/`ComponentPool<T>` types, not wrappers with `.Value`; there is no runtime `Inject` step and no reflection; there is no `EcsWorldInject` because `World` is a parameter of `Run`; keyed shared data is `[Shared("key")]`. The generator DLL sits in `Plugins/` with the `RoslynAnalyzer` label and is picked up by Unity 2021.2+; a .NET project references the generator as an analyzer. Misuse is a compile error (KECS001-KECS012) or, for a hand-written override of a generated `Init` without `base.Init`, the warning KECS013, not a runtime failure.
+Differences: the fields are the real `Filter`/`ComponentPool<T>` types, not wrappers with `.Value`; there is no runtime `Inject` step and no reflection; there is no `EcsWorldInject` because `World` is a parameter of `Run`; keyed shared data is `[Shared("key")]`. The generator DLL sits in `Plugins/` with the `RoslynAnalyzer` label and is picked up by Unity 2021.2+; a .NET project references the generator as an analyzer. Misuse is a compile error (KECS001 to KECS012, KECS017 to KECS019) or a compiler warning (KECS013 for a hand-written override of a generated `Init` without `base.Init`, KECS014 to KECS016 for a marked field that is not injected), not a runtime failure; the table is in [Generated Init](guides/source-generator.md#diagnostics).
 
 ### EcsBootstrap as the Unity entry point
 

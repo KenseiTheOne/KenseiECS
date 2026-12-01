@@ -259,8 +259,10 @@ namespace KenseiECS.Tests {
             }
         }
 
+        // Up to 2.4.0 world listeners got OnEntityDestroyed for it, of an entity they were never told
+        // was created.
         [Test]
-        public void CreateEntity_DestroyedByItsComponentListener_NoOnEntityCreated() {
+        public void CreateEntity_DestroyedByItsComponentListener_NoOnEntityCreatedNorDestroyed() {
             var world = new World();
             var recorder = new RecordingWorldListener();
             world.AddEventListener(recorder);
@@ -269,7 +271,7 @@ namespace KenseiECS.Tests {
             var entity = world.CreateEntity(new HpLow());
 
             Assert.That(world.IsAlive(entity), Is.False);
-            Assert.That(recorder.Events, Is.EqualTo(new[] { "destroyed " + entity.Index }));
+            Assert.That(recorder.Events, Is.Empty);
         }
 
         // ---- The free-slot list grown out of ReleaseSlot

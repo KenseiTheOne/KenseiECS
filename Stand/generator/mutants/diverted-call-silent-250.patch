@@ -1,0 +1,15 @@
+Mutant: diverted-call-silent-250
+Kind: bug
+Since: 2.5.0
+Version-note: the check of what the base.Init call binds to exists from 2.5.0
+Expect: R-BASE-INIT-SKIPPED, R-FIELDS-NULL
+Why: Rollback of a 2.5.0 diagnostic (NF10): in the 2.1 layout a base.Init(world, shared) that C# binds to another Init overload of a class in between counts as the call, no KECS006, and the base Init never runs, as up to 2.4.0 (guide 2.5.0: 'does not run the base Init and is KECS006 like a missing call').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -375,5 +375,5 @@
+                         // (Init(in World, SharedData), Init(World, object), ...): the base Init still never runs.
+-                        var taker = OverloadTakingBaseInitCalls(symbol);
++                        IMethodSymbol taker = null;
+                         if (taker != null) {

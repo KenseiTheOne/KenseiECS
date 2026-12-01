@@ -539,8 +539,17 @@ namespace KenseiStand.Generator {
             if (probe.Kecs013) rules222.Add("warning KECS013");
             if (probe.GenericHelperAllowed) rules222.Add("a generic Init<T> helper takes no call");
             if (probe.HookSupported) rules222.Add("an override of a base OnInit hook runs once");
+            var rules250 = new List<string>();
+            if (probe.Kecs014) rules250.Add("warning KECS014 on a static marked field");
+            if (probe.Kecs015) rules250.Add("warning KECS015 on [field: ...] of an auto-property");
+            if (probe.Kecs016) rules250.Add("warning KECS016 on two kinds of attribute");
+            if (probe.AliasInjected) rules250.Add("attributes through a using alias are injected");
+            if (probe.Kecs015Event) rules250.Add("warning KECS015 on [field: ...] of a field-like event");
+            if (probe.Kecs018) rules250.Add("error KECS018 on a member or class named Init");
+            if (probe.Kecs019) rules250.Add("error KECS019 on a type in [Exc] and in [Inc] or [Any]");
             yield return $"Contract: profile {profile} (Contract.cs) transcribes docs/guides/source-generator.md and CHANGELOG {(profile == "2.1" ? "2.1.1" : "2.2.0-2.2.2")}; " +
                          (profile == "2.1" ? "" : rules222.Count > 0 ? "the 2.2.2 rules apply where this tree's documents make them (" + string.Join(", ", rules222) + "); " : "the rules of 2.2.0 and 2.2.1 apply (the 2.2.2 sentences are not in this tree's documents); ") +
+                         (profile == "2.1" ? "" : rules250.Count > 0 ? "the 2.5.0 rules too (" + string.Join(", ", rules250) + "); " : "") +
                          "what the documents leave open is checked only by the universal rules (no crash, only KECS diagnostics, generated code without errors, every injected field filled with what the documented call returns, the base Init once and before the derived OnInit).";
             var inactive = settings.Claims.Claims.Where(c => !c.Active).ToList();
             yield return $"Versioned profile: {settings.Claims.Claims.Count} claims, {settings.Claims.Claims.Count - inactive.Count} active on this tree (package {version}{(settings.Claims.Unreleased ? ", with unreleased CHANGELOG entries" : "")}{(settings.Claims.DocsAvailable ? "" : ", no docs/ folder: claims from docs/ are judged by the version")})" +
@@ -557,9 +566,11 @@ namespace KenseiStand.Generator {
                 var text = File.ReadAllText(changelog);
                 var sections = Regex.Split(text, @"(?m)^## ");
                 // The newest release the model transcribes; the sections above it are reported. An [Unreleased] section is
-                // modelled when this tree's documents carry the 2.2.2 sentences the rules rest on.
+                // modelled when this tree's documents carry the 2.2.2 and 2.5.0 sentences the rules rest on.
                 var modelled = profile == "2.1" ? new[] { "[2.1.1]" } : new[] { "[2.2.2]", "[2.2.1]", "[2.2.0]" };
-                bool unreleasedModelled = profile != "2.1" && probe.FieldsBeforeBase && probe.VirtualEverywhere && probe.Layout21NeedsCall && probe.Kecs013;
+                bool unreleasedModelled = profile != "2.1" && probe.FieldsBeforeBase && probe.VirtualEverywhere && probe.Layout21NeedsCall && probe.Kecs013
+                    && probe.Kecs014 && probe.Kecs015 && probe.Kecs016 && probe.AliasInjected
+                    && probe.Kecs015Event && probe.Kecs018 && probe.Kecs019;
                 foreach (var section in sections) {
                     if (!section.StartsWith("[")) {
                         continue;

@@ -15,9 +15,29 @@
         <NoWarn>$(NoWarn);RS2008</NoWarn>
     </PropertyGroup>
 
+    <!-- The generator carries the version of the Unity package it ships in (KenseiECS/package.json),
+         so the DLL in KenseiECS/Plugins says which release it belongs to. No commit hash in the
+         version: the DLL is committed together with the sources it is built from, so the hash
+         would always name the commit before, and the same sources would give different bytes. -->
+    <PropertyGroup>
+        <KenseiPackageJson>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../KenseiECS/package.json'))</KenseiPackageJson>
+        <Version>$([System.Text.RegularExpressions.Regex]::Match($(KenseiPackageJson), '"version"\s*:\s*"([^"]+)"').Groups.get_Item(1).Value)</Version>
+        <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    </PropertyGroup>
+
     <ItemGroup>
         <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="3.8.0" PrivateAssets="all" />
         <PackageReference Include="Microsoft.CodeAnalysis.Analyzers" Version="3.3.4" PrivateAssets="all" />
     </ItemGroup>
+
+    <!-- dotnet build KenseiECS.Generators -c Release -p:UpdatePackage=true
+         puts the built generator into the Unity package. Opt-in: an ordinary build must not
+         change a committed file. PackagedDll_* in KenseiECS.Generators.Tests fail while the
+         packaged DLL is behind the sources. -->
+    <Target Name="CopyGeneratorToPackage" AfterTargets="Build" Condition="'$(UpdatePackage)' == 'true'">
+        <Error Condition="'$(Configuration)' != 'Release'" Text="UpdatePackage=true needs -c Release: the packaged generator is the Release build." />
+        <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(MSBuildThisFileDirectory)../KenseiECS/Plugins" />
+        <Message Importance="high" Text="KenseiECS.Generators $(Version) -> KenseiECS/Plugins/KenseiECS.Generators.dll" />
+    </Target>
 
 </Project>

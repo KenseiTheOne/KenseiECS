@@ -73,6 +73,25 @@ namespace KenseiStand.Generator {
         /// list of its own ([System.NonSerialized] [Pool]), "list" in the same list ([System.NonSerialized, Pool]).
         /// </summary>
         public string Foreign;
+        /// <summary>
+        /// An auto-property whose backing field carries the attribute (`[field: Pool] public ComponentPool&lt;C0&gt; Name { get; set; }`):
+        /// never injected (2.5.0: the warning KECS015; up to 2.4.0 the generated code did not compile next to an injected field).
+        /// </summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Property;
+        /// <summary>
+        /// A field-like event whose backing field carries the attribute (`[field: Pool] public event System.Action Name;`): never
+        /// injected (2.5.0: the warning KECS015; up to 2.4.0 nothing was said).
+        /// </summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Event;
+        /// <summary>
+        /// A second kind of injection attribute on the same field ([Pool] [Shared]): a kind after <see cref="Kind"/> in the order
+        /// filter, Pool, Group, Shared, so the field type stays the one of <see cref="Kind"/>, which is applied (2.5.0: the warning
+        /// KECS016 names the other one).
+        /// </summary>
+        public FieldKind? Also;
+
+        /// <summary> Whether the generated Init assigns the field: an instance field, not a static one or the backing field of a property or event. </summary>
+        [JsonIgnore] public bool Injected => !Static && !Property && !Event;
     }
 
     /// <summary>
@@ -158,7 +177,7 @@ namespace KenseiStand.Generator {
         /// <summary> Free-form note shown in the layout table. </summary>
         public string Note;
 
-        [JsonIgnore] public bool IsGenerated => Fields.Any(f => !f.Static);
+        [JsonIgnore] public bool IsGenerated => Fields.Any(f => f.Injected);
         [JsonIgnore] public bool IsGeneric => !string.IsNullOrEmpty(TypeParams) || Outers.Any(o => !string.IsNullOrEmpty(o.TypeParams));
         [JsonIgnore] public string Plain => Name.TrimStart('@');
     }
@@ -218,6 +237,32 @@ namespace KenseiStand.Generator {
             }
             return prefix + n;
         }
+
+        /// <summary> Namespace of the component types declared in a late file (see <see cref="LateTypes"/>). </summary>
+        public const string LateNs = "global::StandLate.";
+
+        /// <summary>
+        /// The component types (L0, L1, ...) that the classes of <paramref name="asm"/> name from <see cref="LateNs"/>. They are
+        /// declared in a file of their own that joins the compilation after the generator ran, like the output of another
+        /// source generator: the generator sees them unresolved, the compiler finds them.
+        /// </summary>
+        public SortedSet<string> LateTypes(Asm asm) {
+            var used = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var c in Classes.Where(c => c.Asm == asm && IsActive(c))) {
+                foreach (var f in c.Fields) {
+                    foreach (var t in f.Inc.Concat(f.Exc).Concat(f.Any).Append(f.Type)) {
+                        foreach (var part in (t ?? "").Split(',', ' ', '<', '>', '?', '[', ']')) {
+                            if (part.StartsWith(LateNs)) {
+                                used.Add(part.Substring(LateNs.Length));
+                            }
+                        }
+                    }
+                }
+            }
+            return used;
+        }
+
+        public static bool IsLateType(string type) => (type ?? "").Contains(LateNs);
 
         public ProgramModel Clone() => Json.Clone(this);
     }

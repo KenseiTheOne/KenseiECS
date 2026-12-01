@@ -92,6 +92,7 @@ namespace Stand.Runner {
         public static readonly SemVer V220 = new SemVer(2, 2, 0);
         public static readonly SemVer V221 = new SemVer(2, 2, 1);
         public static readonly SemVer V222 = new SemVer(2, 2, 2);
+        public static readonly SemVer V250 = new SemVer(2, 5, 0);
 
         /// <summary> The version the profile was chosen for, and where it came from (package.json, --contract-version, API probe). </summary>
         public string Version;
@@ -112,6 +113,14 @@ namespace Stand.Runner {
         /// group or phase ("A system or group and a phase with one name split it"). Up to 2.2.1: the second replaces the first.
         /// </summary>
         public bool DuplicateNameSplit;
+
+        /// <summary>
+        /// 2.5.0: Destroy goes on past a system whose Destroy throws (every system destroyed, nested runners left
+        /// uninitialized, one exception rethrown as is or several as one flat AggregateException). True when the rule
+        /// is checked on this tree (a 2.5.0+ tree, or an older one whose documents already make the promise); otherwise
+        /// the behaviour is recorded as the contract question Q-DESTROY-THROWS.
+        /// </summary>
+        public bool DestroyThrowsChecked;
 
         /// <summary> The tree is judged by an explicit --contract-version: its rules apply without their sentences in the tree's documents. </summary>
         public bool ExplicitVersion;
@@ -145,6 +154,9 @@ namespace Stand.Runner {
             if (DuplicateNameSplit) extras.Add("a name of a system or group and of a phase is split between them");
             if (extras.Count > 0) {
                 sb.Append("; 2.2.2 rules: ").Append(string.Join(", ", extras));
+            }
+            if (DestroyThrowsChecked) {
+                sb.Append("; 2.5.0 rule: a Destroy that throws does not stop the others");
             }
             return sb.ToString();
         }
@@ -315,6 +327,18 @@ namespace Stand.Runner {
                     ("docs:concepts/runner.md", "The slot starts as the group is when it is registered"),
                     ("changelog", "starts the group's slot as the group is"));
             }
+            // 2.5.0: Destroy goes on past a throwing Destroy. Up to 2.4.0 no document says what happens (it stopped at the
+            // first throwing system): the custom scenario records the behaviour as the question Q-DESTROY-THROWS there.
+            ByClaims(Stand.Runner.Rules.DestroyThrows, V250,
+                "2.5.0 documents that a Destroy that throws does not stop the others: every system is destroyed, those of nested runners included (which are left " +
+                "uninitialized, so the next Init initializes them again), then the exception is rethrown as is, or, when more than one Destroy threw, one flat " +
+                "AggregateException holds them all in the order they were thrown.",
+                ("xml:Systems/SystemsRunner.cs", "A Destroy that throws does not stop the others: every system is destroyed, then the exception is rethrown (several: one flat AggregateException, in the order they were thrown)"),
+                ("xml:Systems/SystemsRunner.cs", "If the Destroy of a system throws, every other system is still destroyed, nested runners included; then the exception is rethrown as is, or, when more than one Destroy threw, one flat AggregateException holds them all in the order they were thrown"),
+                ("docs:concepts/runner.md", "A Destroy that throws does not stop the others: every system is destroyed, those of nested runners included, and then the exception is rethrown as is"),
+                ("changelog", "Every system is now destroyed, those of nested runners included; then the exception is rethrown as is, or, when more than one Destroy threw, one flat AggregateException holds them all in the order they were thrown"));
+            DestroyThrowsChecked = V >= V250 || StatusOf(Stand.Runner.Rules.DestroyThrows) == "defect";
+
             // Promises older than every version the stand models.
             ByClaims(Stand.Runner.Rules.SharedProperty, new SemVer(2, 0, 0),
                 "XML of SystemsRunner.Shared (2.0.0+): \"Shared data passed to systems in Init\".",

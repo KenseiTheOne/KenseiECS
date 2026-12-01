@@ -1,0 +1,26 @@
+Mutant: mut-cleanup-stops-at-throw
+Kind: bug
+Since: 2.5.0
+Version-note: rolls back a fix of 2.5.0 (CHANGELOG [Unreleased]); 2.4.0 and older trees have the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.4.0 (review of the core)
+Configs: rel, dbg
+Expect: known RV7 found
+Expect: defect run:cleanup-after-system-throws repro-verified
+Why: the OneFrame cleanup of a Run whose system threw stops at the first cleanup that throws too: its exception replaces the system's and the OneFrame types after it are not cleaned
+
+diff --git a/KenseiECS/Systems/SystemsRunner.cs b/KenseiECS/Systems/SystemsRunner.cs
+--- a/KenseiECS/Systems/SystemsRunner.cs
++++ b/KenseiECS/Systems/SystemsRunner.cs
+@@ -953,11 +953,7 @@
+         [MethodImpl(MethodImplOptions.NoInlining)]
+         private void CleanOneFramesAfterFailure(World world, int from) {
+             for (int i = from; i < _oneFrameCleanups.Count; i++) {
+-                try {
+-                    _oneFrameCleanups[i].Cleanup(world);
+-                } catch {
+-                    // The exception already on its way out is the one Run reports.
+-                }
++                _oneFrameCleanups[i].Cleanup(world);
+             }
+         }
+ 

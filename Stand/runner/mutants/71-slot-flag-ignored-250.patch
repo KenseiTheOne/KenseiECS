@@ -1,0 +1,21 @@
+Mutant: slot-flag-ignored-250
+Kind: bug
+Since: 2.5.0
+Version-note: the SystemsRunner.RunSystems of 2.5.0 (the OneFrame cleanup moved into the protected region); slot-flag-ignored-231 is the same mutant for 2.3.1 and 2.4.0, slot-flag-ignored-230 for 2.3.0, slot-flag-ignored for 2.2.2 and older
+Class: flags
+Configs: rel, dbg
+Expect: RUNNER-RUN-DISABLED-RAN, RUNNER-RUN-ORDER, BOOTSTRAP-LIFECYCLE
+Why: a disabled slot still runs
+
+diff --git a/KenseiECS/Systems/SystemsRunner.cs b/KenseiECS/Systems/SystemsRunner.cs
+--- a/KenseiECS/Systems/SystemsRunner.cs
++++ b/KenseiECS/Systems/SystemsRunner.cs
+@@ -908,7 +908,7 @@
+             int cleanup = -1;
+             try {
+                 for (int i = 0; i < _runSystems.Count; i++) {
+-                    if (!_runSystemEnabled[i]) {
++                    if (_runSystemEnabled[i] && !_runSystemEnabled[i]) {
+                         // A skipped inline group still drops its cleanWhenDisabled one-frame types.
+                         if (_hasSkipCleanup) {
+                             CleanSkippedSlot(i, world);

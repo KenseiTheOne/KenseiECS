@@ -6,6 +6,7 @@
     {"id": "windows", "title": "Findings of the Windows review of 2.2.0"},
     {"id": "windows-low", "title": "Low-priority and incidental findings of the Windows review that the stand catches"},
     {"id": "stand", "title": "Found by the stand (neither the game project nor the review had them)"},
+    {"id": "review-240", "title": "Findings of the review of the core of 2.4.0"},
     {"id": "older", "title": "Found by the stand in older versions only (fixed; the entry guards against a regression)"}
   ],
   "entries": [
@@ -409,6 +410,70 @@
       "match": [{"module": "generator", "kind": "known", "key": "NF5"}]
     },
     {
+      "id": "NF6", "group": "stand", "source": "stand", "module": "generator", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "[field: Pool] on an auto-property next to an injected field: the generated Init assigns the compiler-named backing field and does not compile (CS1001/CS0103)",
+      "example": "partial class S : ISystem { [Pool] ComponentPool<A> _a; [field: Pool] ComponentPool<B> B { get; set; } } /* CS1001 */",
+      "note": "Found by the 2.4.0 review. 2.5.0 reports KECS015 and injects the field next to it.",
+      "fixedIn": "2.5.0",
+      "match": [{"module": "generator", "kind": "known", "key": "NF6"}]
+    },
+    {
+      "id": "NF7", "group": "stand", "source": "stand", "module": "generator", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "A system class that leaves the name Init to nobody (a field, property, event or nested type named Init next to injected fields, or a class named Init or OnInit): the generated Init or partial OnInit collides with it and does not compile (CS0102/CS0542)",
+      "example": "partial class S : IRunSystem { [Pool] ComponentPool<A> _a; public bool Init; } /* CS0102 in S.Injection.g.cs */",
+      "note": "Found after the 2.4.0 review. 2.5.0 reports KECS018 instead and generates nothing for such a class; a class named OnInit gets its Init without the hook.",
+      "fixedIn": "2.5.0",
+      "match": [{"module": "generator", "kind": "known", "key": "NF7"}]
+    },
+    {
+      "id": "NF8", "group": "stand", "source": "stand", "module": "generator", "severity": "high", "configs": ["rel", "dbg"],
+      "title": "An override of a base OnInit hook over a generated base whose own generated Init calls no base (its base is not a system, or has an abstract Init): the override is left to the base Init, which never calls it, and silently never runs",
+      "example": "class Helper { public void Init(World w, SharedData s) { OnInit(w, s); } protected virtual void OnInit(World w, SharedData s) {} } partial class Middle : Helper { [Pool] ComponentPool<A> _a; } partial class Leaf : Middle { [Pool] ComponentPool<B> _b; protected override void OnInit(World w, SharedData s) {} } /* Leaf.OnInit never runs */",
+      "note": "Found by the full run of the stand on 2.4.0 (seed 20264674); a defect from 2.2.2 on (guide, A base with its own OnInit: \"Override the hook, and it runs once, after the derived fields are filled\"). 2.5.0 follows what the generated Init of the base between really calls and calls the override from the derived class's generated Init. Layouts F-hook-override-over-generated-nonsystem and F-hook-override-over-generated-abstract, each also with the base and the generated middle in another assembly (/lib); mutant hook-left-to-base-250.",
+      "fixedIn": "2.5.0",
+      "match": [{"module": "generator", "kind": "known", "key": "NF8"}]
+    },
+    {
+      "id": "NF9", "group": "stand", "source": "stand", "module": "generator", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "Hand-written overrides between generated classes are judged by the Init the compilation binds them to before the generated code exists: a second override in a row, or one over a generated base in the 2.1 layout, is a false KECS006 on the derived system (KECS006 instead of KECS012 when its OnInit calls base.Init), and over a generated base with its own error a second KECS006",
+      "example": "partial class Root { [Pool] ComponentPool<A> _a; } class First : Root { public override void Init(World w, SharedData s) { base.Init(w, s); } } class Second : First { public override void Init(World w, SharedData s) { base.Init(w, s); } } partial class Leaf : Second { [Pool] ComponentPool<B> _b; } /* KECS006 on Leaf */",
+      "note": "Found by the full run of the stand on 2.4.0 (seeds 20261775, 20264568, 20264452, 20265578); a defect on every 2.2 version (guide, Inheritance: the chain works through intermediate classes; CHANGELOG 2.2.0: no second error). 2.5.0 looks up the generated Init such an override ends at. Layouts F-hand-two-overrides-generated-below, F-hand-two-overrides-generated-below-call, F-hand-override-over-layout21-generated, N-cascade-over-hand-override, N-cascade-over-two-hand-overrides; mutant override-of-generated-unseen-250.",
+      "fixedIn": "2.5.0",
+      "match": [{"module": "generator", "kind": "known", "key": "NF9"}]
+    },
+    {
+      "id": "NF10", "group": "stand", "source": "stand", "module": "generator", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "2.1 layout whose base.Init(world, shared) in OnInit is bound by C# to another Init overload of a class in between (Init(in World, SharedData), Init(World, object), ...): the base Init the runner used to reach never runs, without a diagnostic",
+      "example": "class Root : IInitSystem { public void Init(World w, SharedData s) {} } class Helper : Root { public void Init(in World w, SharedData s) {} } partial class Leaf : Helper, IInitSystem { [Pool] ComponentPool<A> _a; partial void OnInit(World w, SharedData s) { base.Init(w, s); /* Helper.Init */ } }",
+      "note": "A contract question up to 2.4.0 (the documents report such overloads only for the generated base.Init); found by the full run of the stand on 2.4.0 (seed 20264149). 2.5.0 reports KECS006 where a missing call would be one, and from then on a silent skip is a defect (claim layout21-call-diverted-250). The same call over an abstract base Init loses nothing and is no longer a question on any version. Layouts N-KECS006-layout21-call-diverted, N-KECS006-layout21-call-diverted-fields; mutant diverted-call-silent-250.",
+      "contract": [
+        {"versions": "2.2.0-2.4.0", "status": "question", "basis": "the documents report an Init overload in between (KECS006) only for the generated base.Init call"},
+        {"versions": ">=2.5.0", "status": "defect", "basis": "guide 2.5.0: a base.Init(world, shared) that C# binds to another Init overload does not run the base Init and is KECS006 like a missing call"}
+      ],
+      "fixedIn": "2.5.0",
+      "match": [{"module": "generator", "kind": "known", "key": "NF10"}]
+    },
+    {
+      "id": "NF11", "group": "stand", "source": "stand", "module": "generator", "severity": "high", "configs": ["rel", "dbg"],
+      "title": "A class that lists IInitSystem over a hand-written override of an Init that hides the Init of a generated base (public new virtual void Init in a class between, overridden further down) is chained to the override without a word: the injected fields of that base stay null unless the hiding Init calls its own base",
+      "example": "partial class Root { [Pool] protected ComponentPool<A> _a; } class Hiding : Root { public new virtual void Init(World w, SharedData s) {} } class Between : Hiding { public override void Init(World w, SharedData s) { base.Init(w, s); } } partial class Leaf : Between, IInitSystem { [Pool] ComponentPool<B> _b; } /* Root._a == null, no KECS006 */",
+      "note": "Found while fixing NF9 (not by the fuzzer: the oracle takes a hand-written Init that stops the chain for the program's business). The documents ask for KECS006 here from 2.2.2 (the 2.1 layout without base.Init over a base with injected fields); up to 2.4.0 the stand reports the missing error as a question, and the same class with base.Init in OnInit gets a false KECS012 (GN2). 2.5.0 makes it the 2.1 layout, and a missing KECS006 is a defect there (claim layout21-hidden-fields-250). Layouts F-list-over-override-of-hiding-init/nocall and /call; mutant hidden-fields-chained-250.",
+      "contract": [
+        {"versions": "2.2.0-2.4.0", "status": "question", "basis": "a missing documented error is a question; the null fields behind a hand-written hiding Init are the program's own"},
+        {"versions": ">=2.5.0", "status": "defect", "basis": "guide 2.5.0: such a class is the 2.1 layout, not a chained one: without the base.Init call it is KECS006"}
+      ],
+      "fixedIn": "2.5.0",
+      "match": [{"module": "generator", "kind": "known", "key": "NF11"}]
+    },
+    {
+      "id": "NF12", "group": "stand", "source": "stand", "module": "generator", "severity": "high", "configs": ["rel", "dbg"],
+      "title": "A type in [Inc], [Exc] or [Any] that the compilation cannot resolve when the generator runs (a typo, or a component that another source generator adds), in the usual params form [Inc(typeof(X))]: the generator throws (InvalidOperationException: TypedConstant is not an array), CS8785, and no system of the assembly gets its Init",
+      "example": "partial class Good : IRunSystem { [Pool] ComponentPool<A> _a; } partial class Typo : IRunSystem { [Inc(typeof(Postion))] Filter _f; } /* CS8785; Good has no Init either */",
+      "note": "Found by the review of the 2.5.0 candidate, present in 2.4.0 and older. The stand imitates the output of another generator with component types declared in a late file (ProgramModel.LateTypes, layouts F-late-type-inc and F-late-type-mixed); a type that does not exist at all is covered by KenseiECS.Generators.Tests. 2.5.0 reads the types from the attribute as written, leaves the unknown type to the compiler, and reports an exception on one class as KECS020 instead of failing as a whole. Mutant unresolved-type-throws-250.",
+      "fixedIn": "2.5.0",
+      "match": [{"module": "generator", "kind": "known", "key": "NF12"}]
+    },
+    {
       "id": "U-DEVDEFINE", "group": "stand", "source": "stand", "module": "unity", "severity": "low", "configs": ["rel", "dbg"],
       "title": "A release player build with KENSEI_DEBUG and a hand-written DEVELOPMENT_BUILD (extraScriptingDefines, csc.rsp or Additional Compiler Arguments) gets past the #error: KenseiECS.dll with validation goes into a release player",
       "example": "options.extraScriptingDefines = new[] { \"KENSEI_DEBUG\", \"DEVELOPMENT_BUILD\" }; BuildPipeline.BuildPlayer(options); /* passes */",
@@ -425,6 +490,76 @@
       "example": "w.Reserve(n, n); w.CreateEntity(new A()); /* 400 088 B, the first time in the process */",
       "note": "Contract question, not a regression: the same in 2.1.1, 2.2.0 and 2.2.1, and the docs neither include nor exclude the first call of a process (the package tests warm up first). The cause is established by --run-cctors-of KenseiECS.EcsProfiler.",
       "match": [{"module": "alloc", "kind": "alloc-watch", "key": "A-PROFILER", "scenarios": ["create.first_entity_of_process", "reserve.first_entities_of_process"], "metrics": ["one-time bytes"], "causes": ["cctor:KenseiECS.EcsProfiler", "run_cctors"]}]
+    },
+    {
+      "id": "A-USED-WORDS", "group": "stand", "source": "stand", "module": "alloc", "severity": "info", "configs": ["rel", "dbg"],
+      "title": "2.4.0: a world with more than one mask word (a type index of 64 or above) keeps 8 more bytes per entity slot, the summary _usedWords: +1 046 752 B allocated while 50 000 entities are created without a reserve, +400 032 B with ReserveEntities(50 000)",
+      "example": "/* 65 generated types, 50 000 entities, no reserve: 2.3.1 5 359 504 B, 2.4.0 6 406 256 B; 64 types (one word): 4 309 848 against 4 309 856 B */",
+      "note": "The documented cost of a 2.4.0 design change, not a leak: CHANGELOG 2.4.0, Changed: \"A world that uses a component type with an index of 64 or above (more than one mask word) keeps 8 more bytes per entity slot: the summary of the mask words each entity uses\"; architecture.md: \"8 bytes of _usedWords when W > 1\". It buys DestroyEntity and CopyEntity that read word 0 and the used words only (WideMask DestroyCreate -29% against 2.3.1). Core/World.cs of 2.4.0 (commit d278412): the field (line 69), EnsureMaskWords creates it with the second word (line 2322, ulong[256] = 2 072 B), ResizeEntityStorage doubles it with the slot arrays (line 2278). Organic 50 000 entities: 2 072 B + the doublings 512 to 65 536 (24 + 8 x n each, 1 044 672 B) + 8 B of the World object (_usedWords, _orphans) = 1 046 752 B, the same for 100 and 1000 types, 0 filters and 100, rare and spread; 524 312 B of it stays live. ReserveEntities(50 000): ulong[50 000] = 400 024 B + 8. Before 2.4.0 these numbers moved by at most +34 832 B against 2.1.1 (2.2.2), under the threshold; 2.3.0 and 2.3.1 measure the same. The alloc module has no documented-cost rule for world memory, so its items stay regressions; the entry claims them. Against 2.1.1 (no Reserve) only the organic layouts compare; against 2.2.0 or newer reserve_rare.100.0 and reserve_late_rare.100.0 show too (+400 032 and +402 104 B over a 1% threshold of about 230 KB); the 1000-type reserve layouts and organic_spread.1000.0 stay under 1%.",
+      "contract": [{"versions": ">=2.4.0", "status": "documented", "basis": "CHANGELOG 2.4.0 (Changed), architecture.md: 8 bytes per entity slot of _usedWords when the world has more than one mask word"}],
+      "match": [{"module": "alloc", "kind": "alloc-scenario", "metrics": ["memory"], "scenarios": ["mem.organic_rare.100.0", "mem.organic_rare.300.0", "mem.organic_rare.1000.0", "mem.organic_rare.1000.100", "mem.organic_spread.100.0", "mem.organic_spread.300.0", "mem.organic_spread.1000.0", "mem.reserve_rare.100.0", "mem.reserve_rare.300.0", "mem.reserve_rare.1000.0", "mem.reserve_rare.1000.100", "mem.reserve_spread.100.0", "mem.reserve_spread.300.0", "mem.reserve_spread.1000.0", "mem.reserve_late_rare.100.0", "mem.reserve_late_rare.300.0", "mem.reserve_late_rare.1000.0"]}]
+    },
+    {
+      "id": "Q-PENDING-STALE", "group": "stand", "source": "stand", "module": "contracts", "severity": "info", "configs": ["dbg"],
+      "title": "2.5.0, KENSEI_DEBUG: a command recorded on a default PendingEntity (or one of another buffer or an earlier recording) throws InvalidOperationException and is not recorded; the commands recorded before it stay in the buffer",
+      "example": "var p = buffer.CreateEntity(new A()); buffer.Add(default(PendingEntity), new B()); /* KENSEI_DEBUG: InvalidOperationException, buffer.Count == 1 */",
+      "note": "The intended change of the 2.5.0 fix for stale PendingEntity handles (CHANGELOG [Unreleased], Fixed: a PendingEntity of another CommandBuffer, of a recording the buffer has played back or cleared since, or a default one, silently named another entity of the buffer). Up to 2.4.0 the call was accepted and Playback applied the command to the first entity the buffer created, so the contracts module, which compares the state after the exception with a fresh object, reports the new exception with the earlier CreateEntity still in the buffer as a question against v2.4.0. Release does not check it, as for other handles.",
+      "contract": [{"versions": ">=2.5.0", "status": "documented", "basis": "XML of PendingEntity and docs/guides/command-buffer.md: \"that command is not recorded, and the commands recorded before it stay in the buffer\""}],
+      "match": [
+        {"module": "contracts", "kind": "question", "key": "q:state:CommandBuffer.Add<CA>(PendingEntity,CA)@null-entity:IOE"},
+        {"module": "contracts", "kind": "question", "key": "q:state:CommandBuffer.Set<CA>(PendingEntity,CA)@null-entity:IOE"},
+        {"module": "contracts", "kind": "question", "key": "q:state:CommandBuffer.Remove<CA>(PendingEntity)@null-entity:IOE"},
+        {"module": "contracts", "kind": "question", "key": "q:state:CommandBuffer.DestroyEntity(PendingEntity)@null-entity:IOE"}
+      ]
+    },
+    {
+      "id": "RV1", "mustCatchOn": "2.4.0", "group": "review-240", "source": "review of 2.4.0", "module": "contracts", "severity": "high", "configs": ["rel", "dbg"],
+      "title": "A snapshot does not keep the generations of the slots without an entity: after WorldSerializer.Load a handle that was dead when the world was saved names the next entity created in its slot (IsAlive true for an entity destroyed before the save)",
+      "example": "w.DestroyEntity(gone); s.Save(w, ms); s.Load(w2, ms); w2.CreateEntity(new CA()); w2.IsAlive(gone); /* true on 2.4.0 */",
+      "note": "A defect on every version with snapshots: the XML doc of WorldSerializer promises that Entity values stored inside components stay valid after a round trip, and a handle that was dead is valid only as a dead one. Fixed after 2.4.0 (CHANGELOG [Unreleased]): snapshot format 2 stores the saved world's high-water mark and the generations of its slots without an entity; version 1 snapshots still load, without them. Probe snapshot/dead-handle-stays-dead of Stand/contracts/src/DiagnosticsReview240.cs; mutant mut-snapshot-no-free-slots.",
+      "match": [{"module": "contracts", "kind": "known", "key": "RV1"}]
+    },
+    {
+      "id": "RV2", "mustCatchOn": "2.4.0", "group": "review-240", "source": "review of 2.4.0", "module": "contracts", "severity": "high", "configs": ["rel", "dbg"],
+      "title": "WorldSerializer.Load and pool listeners: a listener that destroys an entity being restored lets the components restored later land on the freed slot, where the next entity inherits them (KENSEI_DEBUG: Load throws); a listener that adds a component the snapshot also holds makes Load throw \"already has component\"",
+      "example": "pool<Health>.AddListener(OnAdded -> if (hp <= 0) w.DestroyEntity(e)); s.Load(w, ms); /* Position of the destroyed entity is in the pool, on a free slot */",
+      "note": "A contract question on 2.4.0 and older: their documents say that pool and filter listeners run during Load (the components go through the normal Add path) and do not say what a listener may do to a restored entity. The release after 2.4.0 writes it in the XML doc of WorldSerializer (the components of that entity not restored yet are skipped; a component a listener has already added is overwritten with the stored value), and from then on a violation is a defect. Probes load/listener-destroys-entity and load/listener-derives-component; mutant mut-load-listener-blind.",
+      "match": [{"module": "contracts", "kind": "known", "key": "RV2"}]
+    },
+    {
+      "id": "RV3", "mustCatchOn": "2.4.0", "group": "review-240", "source": "review of 2.4.0", "module": "contracts", "severity": "high", "configs": ["rel", "dbg"],
+      "title": "A listener or AutoReset that throws in the middle of an Add or Remove leaves the world inconsistent: the filters the update had not reached keep their old membership (an entity without the component in an Inc filter, one with it in an Exc filter), an entity that lost its last component stays alive without components, and an entity whose AutoReset threw is out of its owning group although it has every owned component",
+      "example": "f1.AddListener(OnEntityRemoved -> throw); w.Remove<A>(e); /* f2 = Inc<A>.Exc<C> still contains e; foreach over f2 and Get<A> fails */",
+      "note": "A defect: world-events.md promises that the exception propagates after the operation is brought to a consistent state, groups.md that membership is exact. Fixed after 2.4.0: the remaining filters are updated without notifying and the entity is destroyed before the exception leaves, and AutoReset runs before the group swap and the version move; the listeners not called yet are not called for that change. A throw inside DestroyEntity still leaves the components not removed yet orphaned, as architecture.md documents. Probes throw/filter-listener-on-remove, throw/filter-listener-on-add, throw/world-listener-last-component, throw/autoreset-group-member; mutants mut-throw-no-settle, mut-autoreset-leaves-group.",
+      "match": [{"module": "contracts", "kind": "known", "key": "RV3"}]
+    },
+    {
+      "id": "RV4", "mustCatchOn": "2.4.0", "group": "review-240", "source": "review of 2.4.0", "module": "contracts", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "A listener that undoes the change it is told about (removes the component in OnEntityAdded or OnComponentAdded, adds it back in OnEntityRemoved or OnComponentRemoved, destroys the entity in OnEntityCreated): the listeners after it are told of the undoing first and of the change afterwards, and end up believing the opposite of what the filter or the world holds",
+      "example": "f.AddListener(L1: OnEntityAdded -> pool<A>.Remove(e)); f.AddListener(L2); w.Add(e, new A()); /* L2: OnEntityRemoved, then OnEntityAdded; f.Contains(e) is false */",
+      "note": "A defect from 2.2.2 on for the Add side (architecture.md: a listener that removes the component again ends the Add for everyone after it; typed listeners already stopped). The removal side (a listener that adds the component back) is a contract question up to 2.4.0 and written down after it (IFilterListener and IWorldEventListener XML, CHANGELOG: ends the removal for the listeners after it). Probes undo/filter-listener-removes-on-enter, undo/world-listener-removes-on-added, undo/filter-listener-adds-back-on-leave; mutant mut-notify-after-undo. fuzz-core follows the rule in its model on a tree whose documents are newer than 2.4.0 (claim dispatch-ends-on-undo): with the old model 506 of its 30 000 quick seeds differ from the fixed code, with the new one none.",
+      "match": [{"module": "contracts", "kind": "known", "key": "RV4"}]
+    },
+    {
+      "id": "RV5", "mustCatchOn": "2.4.0", "group": "review-240", "source": "review of 2.4.0", "module": "contracts", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "The change counter behind change tracking is an int that overflows: after int.MaxValue Add, Modify and MarkChanged calls on tracking pools it goes negative, ChangedSince reports nothing as changed against a bookmark taken before the wrap and old components as changed against one taken after it",
+      "example": "/* counter at int.MaxValue */ int bookmark = w.ChangeVersion; pool.Modify(e).V = 2; pool.ChangedSince(e, bookmark); /* false on 2.4.0 */",
+      "note": "A defect: change-tracking.md promises that a consumer sees exactly the changes made since its own last run. Two billion writes are hours of play for a game that marks a few thousand components per frame. Fixed after 2.4.0: the counter starts again at 1 and ChangedSince compares by age (exact for 2^30 writes after a bookmark once the counter has wrapped; nothing changes before the first wrap). The probe puts the private counter two writes before int.MaxValue by reflection. Probe change-version/wrap; mutant mut-changed-since-plain-compare.",
+      "match": [{"module": "contracts", "kind": "known", "key": "RV5"}]
+    },
+    {
+      "id": "RV6", "mustCatchOn": "2.4.0", "group": "review-240", "source": "review of 2.4.0", "module": "contracts", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "Commands that a listener records into a CommandBuffer during its Playback are applied by the same Playback, but the entities they create overflow the table Playback sized at its start: IndexOutOfRangeException at the 17th, the rest of the buffer is dropped",
+      "example": "pool<Spawn>.AddListener(OnAdded -> { for (i < 20) cb.CreateEntity(new A()); }); cb.CreateEntity(new Spawn()); cb.Playback(w); /* IndexOutOfRangeException, 16 of 20 created */",
+      "note": "A contract question on 2.4.0 and older: no document says whether a buffer may be written during its own Playback (the first 16 entities work). The release after 2.4.0 writes it in the XML doc of Playback, and from then on a violation is a defect. A PendingEntity kept across Playback (it then names the entity of the next batch with the same number) stays a question: it is outside the documented use, a handle for further commands in the same buffer. Probe playback/recorded-during-playback; mutant mut-playback-fixed-resolved.",
+      "match": [{"module": "contracts", "kind": "known", "key": "RV6"}]
+    },
+    {
+      "id": "RV7", "mustCatchOn": "2.4.0", "group": "review-240", "source": "review of 2.4.0", "module": "contracts", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "SystemsRunner.Run: when a system throws and the OneFrame cleanup throws as well (a listener of a OneFrame component), Run reports the cleanup's exception, the system's is lost, and the OneFrame types after the failing one are not cleaned: their events are processed again in the next frame",
+      "example": "r.Add(throwingSystem).OneFrame<Evt1>().OneFrame<Evt2>(); /* OnRemoved<Evt1> throws */ r.Run(); /* the cleanup's exception; Evt2 is still there */",
+      "note": "A defect: runner.md promises that the cleanup runs even if a system throws, architecture.md that a throwing system cannot leave events to be processed twice. Fixed after 2.4.0: every OneFrame type is cleaned and the first exception is the one Run reports. What Destroy() does when the Destroy of one system throws is a different matter: a contract question on 2.4.0 and older (Q-DESTROY-THROWS of the runner module, where Destroy stops at the first throwing system); 2.5.0 documents that every system is still destroyed and the runner module checks it (rule RUNNER-DESTROY-THROWS, mutant destroy-stops-at-throw-250). Probe run/cleanup-after-system-throws; mutant mut-cleanup-stops-at-throw.",
+      "match": [{"module": "contracts", "kind": "known", "key": "RV7"}]
     },
     {
       "id": "C-FILTER-DESTROYED", "group": "older", "source": "stand", "module": "contracts", "severity": "medium", "configs": ["rel", "dbg"],

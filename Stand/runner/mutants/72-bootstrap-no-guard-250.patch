@@ -1,0 +1,21 @@
+Mutant: bootstrap-no-guard-250
+Kind: bug
+Class: bootstrap
+Configs: rel, dbg
+Since: 2.5.0
+Version-note: the EcsBootstrap of 2.5.0 (protected virtual messages, the IsCreated check); bootstrap-no-guard-222 is the same mutant for 2.2.2 to 2.4.0, bootstrap-no-guard for 2.2.1 and older
+Expect: BOOTSTRAP-ISINITIALIZED-GUARD
+Why: EcsBootstrap runs FixedUpdate after a failed Start
+
+diff --git a/KenseiECS/Unity/EcsBootstrap.cs b/KenseiECS/Unity/EcsBootstrap.cs
+--- a/KenseiECS/Unity/EcsBootstrap.cs
++++ b/KenseiECS/Unity/EcsBootstrap.cs
+@@ -261,7 +261,7 @@
+ 
+         /// <summary> Unity message. Runs FixedUpdateSystems while it is initialized. An override must call base.FixedUpdate(). </summary>
+         protected virtual void FixedUpdate() {
+-            if (IsCreated() && FixedUpdateSystems.IsInitialized) {
++            if (IsCreated() && FixedUpdateSystems != null) {
+                 FixedUpdateSystems.Run();
+             }
+         }

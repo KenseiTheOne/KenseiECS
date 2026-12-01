@@ -49,12 +49,25 @@ namespace KenseiStand.Generator {
         public bool? Emitted;
         /// <summary> Claim (Claims.cs) the expectation rests on; null for the universal rules. </summary>
         public string Claim;
+        /// <summary>
+        /// A documented error whose absence is a defect, not a question (R-MISSING-KECS): 2.5.0's KECS019, without which the
+        /// build goes through and the filter throws when Init builds it.
+        /// </summary>
+        public bool MissingIsDefect;
+        /// <summary> With <see cref="MissingIsDefect"/>: what the lost error means, for the message; null for KECS019 (the filter throws). </summary>
+        public string MissingWhy;
+        /// <summary>
+        /// 2.5.0: the warnings the class must get for marked fields the generated Init leaves out (KECS014 a static field,
+        /// KECS015 [field: ...] on an auto-property, KECS016 two kinds of attribute on one field), whatever else the class
+        /// gets; they do not count as a diagnostic of the layout.
+        /// </summary>
+        public List<string> Warnings = new();
 
         public override string ToString() => Kind switch {
             ExpKind.Reports => $"error {string.Join("/", Ids)} ({Layout})",
             ExpKind.Blocked => $"no second error ({Layout})",
             _ => $"{Kind.ToString().ToLowerInvariant()} ({Layout})",
-        };
+        } + (Warnings.Count > 0 ? $", warning {string.Join("/", Warnings)}" : "");
     }
 
     /// <summary>
@@ -114,6 +127,91 @@ namespace KenseiStand.Generator {
 
         /// <summary> 2.2.2: KECS006 of the 2.1 layout sees only the protected and public injected fields of a base in another assembly. </summary>
         public bool Kecs006LibVisible => Has("kecs006-lib-visible-222");
+
+        /// <summary> 2.5.0: "A static field is left alone (warning KECS014)" (up to 2.4.0: "Static fields are ignored."). </summary>
+        public bool Kecs014 => Has("kecs014-static-250");
+
+        /// <summary> 2.5.0: the backing field of an auto-property marked [field: Pool] is not injected (warning KECS015). </summary>
+        public bool Kecs015 => Has("kecs015-field-target-250");
+
+        /// <summary> 2.5.0: two kinds of injection attribute on one field: the first is applied, the other is reported (warning KECS016). </summary>
+        public bool Kecs016 => Has("kecs016-two-kinds-250");
+
+        /// <summary> 2.5.0: "The attributes are recognised by their classes, not by how they are written" (a using alias works). </summary>
+        public bool AliasInjected => Has("alias-injected-250");
+
+        /// <summary> 2.5.0: [field: Pool] on a field-like event is not injected either (warning KECS015). </summary>
+        public bool Kecs015Event => Has("kecs015-event-250");
+
+        /// <summary> 2.5.0: a member named Init that is not a method, or a class named Init, is the error KECS018. </summary>
+        public bool Kecs018 => Has("kecs018-init-name-250");
+
+        /// <summary> 2.5.0: a type in [Exc] that is also in [Inc] or [Any] is the error KECS019. </summary>
+        public bool Kecs019 => Has("kecs019-inc-exc-250");
+
+        /// <summary> 2.5.0: a class that lists IInitSystem is chained over hand-written overrides of any Init the runner does not reach. </summary>
+        public bool ChainOverAnyOverride => Has("chain-over-any-override-250");
+
+        /// <summary> 2.5.0: ... unless a base above that Init has injected fields: the 2.1 layout, KECS006 without the base.Init call. </summary>
+        public bool HiddenFieldsNeedCall => Has("layout21-hidden-fields-250");
+
+        /// <summary> 2.5.0: in the 2.1 layout a base.Init call that another Init overload takes is KECS006 like a missing call. </summary>
+        public bool DivertedCallReported => Has("layout21-call-diverted-250");
+
+        /// <summary> The field warnings of 2.5.0 and the claim each rests on (KECS015 on an event: <see cref="FieldWarningClaim"/>). </summary>
+        public static readonly IReadOnlyDictionary<string, string> FieldWarningClaims = new Dictionary<string, string> {
+            ["KECS014"] = "kecs014-static-250",
+            ["KECS015"] = "kecs015-field-target-250",
+            ["KECS016"] = "kecs016-two-kinds-250",
+        };
+
+        public static bool IsFieldWarning(string id) => id != null && FieldWarningClaims.ContainsKey(id);
+
+        /// <summary> The fields a field warning is about. </summary>
+        public static IEnumerable<FieldModel> FieldWarningSubjects(ClassModel c, string id) => id switch {
+            "KECS014" => c.Fields.Where(f => f.Static),
+            "KECS015" => c.Fields.Where(f => f.Property || f.Event),
+            "KECS016" => c.Fields.Where(f => f.Injected && f.Also != null && !f.Readonly),
+            _ => Enumerable.Empty<FieldModel>(),
+        };
+
+        /// <summary> KECS015 for the backing field of an event only (no auto-property with [field: ...] in the class). </summary>
+        private static bool EventsOnly(ClassModel c, string id) => id == "KECS015" && !c.Fields.Any(f => f.Property) && c.Fields.Any(f => f.Event);
+
+        /// <summary> The mechanism of a missing field warning, for the key of R-MISSING-WARNING. </summary>
+        public static string FieldWarningMechanism(ClassModel c, string id) => id switch {
+            "KECS014" => "static-field",
+            "KECS015" => EventsOnly(c, id) ? "field-target-event" : "field-target-property",
+            _ => "two-kinds",
+        };
+
+        /// <summary> The claim a field warning on <paramref name="c"/> rests on. </summary>
+        public static string FieldWarningClaim(ClassModel c, string id) => EventsOnly(c, id) ? "kecs015-event-250" : FieldWarningClaims[id];
+
+        /// <summary>
+        /// 2.5.0: the warnings <paramref name="c"/> must get. KECS014 and KECS015 are reported for every type with such a
+        /// member ("also for a type that has no other injected field"), KECS016 where the fields of a class are read.
+        /// </summary>
+        private List<string> FieldWarnings(ClassModel c) {
+            var result = new List<string>();
+            if (Kecs014 && FieldWarningSubjects(c, "KECS014").Any()) {
+                result.Add("KECS014");
+            }
+            if ((Kecs015 && c.Fields.Any(f => f.Property)) || (Kecs015Event && c.Fields.Any(f => f.Event))) {
+                result.Add("KECS015");
+            }
+            if (Kecs016 && c.Kind == "class" && FieldWarningSubjects(c, "KECS016").Any()) {
+                result.Add("KECS016");
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// A class whose injected fields are all marked through a using alias, on a tree that documents nothing about aliases:
+        /// up to 2.4.0 docs/architecture.md says the receiver looks for the short names, so it gets nothing. From 2.5.0 the
+        /// attributes are recognised by their classes and such a class is held to the contract like any other.
+        /// </summary>
+        public bool AliasIgnored(ClassModel c) => !AliasInjected && IsAliasOnly(c);
 
         /// <summary> Whether an Init overload in a class between takes the generated base.Init call (a KECS006 reason). </summary>
         public bool Captures(InitKind k) => IsCaptureOverload(k) && !(k == InitKind.GenericHelper && GenericHelperAllowed);
@@ -185,6 +283,7 @@ namespace KenseiStand.Generator {
                 return new Expectation { Kind = ExpKind.Either, Layout = "cyclic hierarchy", Shape = "either:cycle" };
             }
             e = Compute(c);
+            e.Warnings = FieldWarnings(c);
             _busy.Remove(c.Id);
             _memo[c.Id] = e;
             return e;
@@ -195,21 +294,21 @@ namespace KenseiStand.Generator {
         /// docs/architecture.md: the syntax receiver flags a class by the short attribute names Inc, Exc,
         /// Any, Pool, Group, Shared, so such a class is documented to get nothing.
         /// </summary>
-        public static bool IsAliasOnly(ClassModel c) => c.IsGenerated && c.Fields.Where(f => !f.Static).All(f => f.Spelling == "alias");
+        public static bool IsAliasOnly(ClassModel c) => c.IsGenerated && c.Fields.Where(f => f.Injected).All(f => f.Spelling == "alias");
 
-        private static readonly string[] ClassLevelErrors = { "KECS001", "KECS002", "KECS005", "KECS010", "KECS011" };
+        private static readonly string[] ClassLevelErrors = { "KECS001", "KECS002", "KECS005", "KECS010", "KECS011", "KECS018" };
 
         private Expectation Compute(ClassModel c) {
             if (!c.IsGenerated) {
                 return new Expectation { Kind = ExpKind.Hand, Layout = "hand-written", Shape = "hand" };
             }
-            if (IsAliasOnly(c)) {
+            if (AliasIgnored(c)) {
                 return new Expectation { Kind = ExpKind.Either, Layout = "every field marked through a using alias (the receiver looks for the short names, docs/architecture.md)", Shape = "either:alias-only", Doc = "docs/architecture.md, The source generator, step 1", Emitted = false };
             }
             var ids = PerClassErrors(c);
             // The generator emits a class with a bad field as long as another field is valid; only then
             // does its inheritance count.
-            bool emittable = !ids.Any(ClassLevelErrors.Contains) && c.Fields.Any(f => !f.Static && FieldValid(f));
+            bool emittable = !ids.Any(ClassLevelErrors.Contains) && c.Fields.Any(f => f.Injected && FieldValid(f) && !(Kecs019 && ExcludesListed(f)));
             var inherited = emittable ? (Is22 ? Inherit22(c) : Inherit21(c)) : null;
             if (inherited != null && inherited.Kind == ExpKind.Either && c.ListsInit && !c.OnInitCallsBase) {
                 // Whatever the generator decides here, a class that lists IInitSystem itself and does not
@@ -226,7 +325,10 @@ namespace KenseiStand.Generator {
                 };
             }
             if (ids.Count > 0) {
-                return new Expectation { Kind = ExpKind.Reports, Ids = ids, Layout = "per-class error " + string.Join("/", ids), Shape = "perclass:" + string.Join("/", ids), Doc = DocDiagnostics, Emitted = inherited?.Emitted ?? false };
+                // KECS019 alone: without it the build goes through and Init throws, so a missing one is a defect (2.5.0).
+                bool only19 = ids.All(id => id == "KECS019");
+                return new Expectation { Kind = ExpKind.Reports, Ids = ids, Layout = "per-class error " + string.Join("/", ids), Shape = "perclass:" + string.Join("/", ids), Doc = DocDiagnostics, Emitted = inherited?.Emitted ?? false,
+                    MissingIsDefect = only19, Claim = only19 ? "kecs019-inc-exc-250" : null };
             }
             return inherited;
         }
@@ -250,6 +352,12 @@ namespace KenseiStand.Generator {
             return true;
         }
 
+        /// <summary> A filter field that lists a type in [Exc] and also in [Inc] or [Any] (FilterBuilder.End throws; 2.5.0: KECS019). </summary>
+        public static bool ExcludesListed(FieldModel f) => f.Kind == FieldKind.Filter && f.Exc.Any(t => f.Inc.Contains(t) || f.Any.Contains(t));
+
+        /// <summary> A class that leaves the name Init to nobody: a member named Init that is not a method, or the name Init itself (2.5.0: KECS018). </summary>
+        public static bool TakesInitName(ClassModel c) => c.Plain == "Init" || c.Init is InitKind.FieldNamedInit or InitKind.PropertyNamedInit;
+
         private static Expectation Works(string layout, string shape, string doc, string claim = null) => new() { Kind = ExpKind.Works, Layout = layout, Shape = shape, Doc = doc, Claim = claim };
 
         private static Expectation Either(string layout, string shape) => new() { Kind = ExpKind.Either, Layout = layout, Shape = "either:" + shape, Doc = "not covered by the documents" };
@@ -262,7 +370,7 @@ namespace KenseiStand.Generator {
                 ids.Add("KECS010");
                 return ids;
             }
-            foreach (var f in c.Fields.Where(f => !f.Static)) {
+            foreach (var f in c.Fields.Where(f => f.Injected)) {
                 if (f.Readonly) {
                     ids.Add("KECS009");
                     continue;
@@ -279,6 +387,8 @@ namespace KenseiStand.Generator {
                         ids.Add("KECS007");
                     } else if (f.Inc.Concat(f.Exc).Concat(f.Any).Any(t => t.Contains("NotComponent"))) {
                         ids.Add("KECS008");
+                    } else if (Kecs019 && ExcludesListed(f)) {
+                        ids.Add("KECS019");
                     }
                 }
             }
@@ -287,6 +397,9 @@ namespace KenseiStand.Generator {
             }
             if (c.InitNextToFields || c.ExplicitInitNextToFields) {
                 ids.Add("KECS002");
+            }
+            if (Kecs018 && c.IsGenerated && TakesInitName(c)) {
+                ids.Add("KECS018");
             }
             foreach (var o in c.Outers) {
                 if (o.Kind == OuterKind.Record || o.Kind == OuterKind.Interface) {
@@ -338,7 +451,7 @@ namespace KenseiStand.Generator {
                 }
                 var (owner, _) = Renderer.NearestInit(_p, s);
                 // A subclass whose fields are all marked through an alias gets nothing (docs/architecture.md).
-                if (owner?.Id == a.Id && ((s.IsGenerated && !IsAliasOnly(s)) || IsOverrideKind(s.Init))) {
+                if (owner?.Id == a.Id && ((s.IsGenerated && !AliasIgnored(s)) || IsOverrideKind(s.Init))) {
                     return true;
                 }
             }
@@ -350,7 +463,7 @@ namespace KenseiStand.Generator {
         /// <summary> Injected fields above <paramref name="d"/> that the 2.1.1 KECS006 rule sees (in source, or public/protected in a referenced assembly). </summary>
         private bool VisibleFieldsAbove(ClassModel d) {
             foreach (var a in Chain(d)) {
-                foreach (var f in a.Fields.Where(f => !f.Static)) {
+                foreach (var f in a.Fields.Where(f => f.Injected)) {
                     if (a.Asm == d.Asm || IsMetadataVisible(f.Access)) {
                         return true;
                     }
@@ -417,9 +530,9 @@ namespace KenseiStand.Generator {
                     return Either($"a non-method member named Init ({a.Init}) in {a.Plain}", "init-member:" + a.Init);
                 }
                 string via = a.IfaceId != null ? "-via-" + (_p.Iface(a.IfaceId)?.IncludesInit == true ? "composite" : "iface") : "";
-                if (IsOverrideKind(a.Init) && Renderer.NearestInit(_p, a).Owner is ClassModel owner && owner.IsGenerated) {
-                    // The override sits on a generated Init: if that class gets no Init (its own error),
-                    // the chain is blocked there.
+                if (IsOverrideKind(a.Init) && OverriddenGenerated(a) is ClassModel owner) {
+                    // The override sits on a generated Init, directly or through hand-written overrides above
+                    // it: if that class gets no Init (its own error), the chain is blocked there.
                     var eo = For(owner);
                     if (eo.Emitted == false) {
                         string root = eo.Kind == ExpKind.Blocked ? eo.Shape : "blocked:" + eo.Shape;
@@ -454,6 +567,21 @@ namespace KenseiStand.Generator {
                                           + (chained.Kind == ExpKind.Reports ? "; " + chained.Doc : "");
                             if (chained.Kind == ExpKind.Works) {
                                 chained.Claim = "chain-over-overrides-222";
+                            }
+                            return chained;
+                        }
+                        if (ChainOverAnyOverride && IsOverrideKind(a.Init) && ListsInitIface(d) && !FieldsAboveOverriddenInit(d, a)) {
+                            // 2.5.0: the same over hand-written overrides of any Init the runner does not reach (a public
+                            // virtual Init that a class between declares below the explicit one, or as a new Init): "such a
+                            // class is chained over them too, so a base.Init in its OnInit is KECS012 and an Init overload in
+                            // between is KECS006, unless a base above that Init has injected fields".
+                            var chained = ChainTo(d, a, false, captureBy ?? overloadAbove,
+                                $"chained over the hand-written {a.Init} Init of {a.Plain}, which overrides an Init that IInitSystem.Init does not reach, with no injected fields above it (the derived class lists IInitSystem itself)",
+                                "over-unrelated-" + a.Init + via + (a.Asm != d.Asm ? "-lib" : ""), overloadAbove != null);
+                            chained.Doc = DocInheritance + " (2.5.0: 'the same holds over hand-written overrides of a public virtual void Init that a class between declares itself ...: such a class is chained over them too')"
+                                          + (chained.Kind == ExpKind.Reports ? "; " + chained.Doc : "");
+                            if (chained.Kind == ExpKind.Works) {
+                                chained.Claim = "chain-over-any-override-250";
                             }
                             return chained;
                         }
@@ -558,6 +686,20 @@ namespace KenseiStand.Generator {
             return cur != null && !cur.IsGenerated && cur.Init is InitKind.VirtualThenExplicit or InitKind.ExplicitThenVirtual;
         }
 
+        /// <summary>
+        /// Whether a base above the first declaration of the Init that the hand-written override <paramref name="a"/> overrides
+        /// has injected fields that the assembly of <paramref name="d"/> sees (in source, or protected or public in a referenced
+        /// assembly): that Init hides the one that fills them.
+        /// </summary>
+        private bool FieldsAboveOverriddenInit(ClassModel d, ClassModel a) {
+            var seen = new HashSet<string>();
+            var root = a;
+            while (root != null && IsOverrideKind(root.Init) && seen.Add(root.Id)) {
+                root = Renderer.NearestInit(_p, root).Owner;
+            }
+            return root != null && _p.Ancestors(root).Any(x => x.Fields.Any(f => f.Injected && (x.Asm == d.Asm || IsMetadataVisible(f.Access))));
+        }
+
         private Expectation NotOverridable(ClassModel d, ClassModel a, string why, string shape, ClassModel captureBy) {
             var reasons = ReasonsOf(shape, a);
             if (shape.StartsWith("not-impl-")) {
@@ -603,8 +745,19 @@ namespace KenseiStand.Generator {
                         };
                     }
                     if (!BaseInitIsExplicit(d)) {
-                        return WithReason(Reports("KECS006", $"2.1 layout ({why}) without base.Init", "layout21:" + shape + (captureBy != null ? ":capture-" + captureBy.Init : "") + ":nocall" + fieldsTag,
+                        var missingCall = WithReason(Reports("KECS006", $"2.1 layout ({why}) without base.Init", "layout21:" + shape + (captureBy != null ? ":capture-" + captureBy.Init : "") + ":nocall" + fieldsTag,
                             DocInheritance + " (2.2.2: a class in the 2.1 layout without a base.Init call is KECS006)", "layout21-kecs006-222"), reasons);
+                        if (HiddenFieldsNeedCall && shape.StartsWith("not-impl-") && IsOverrideKind(a.Init) && captureBy == null && FieldsAboveOverriddenInit(d, a)) {
+                            // 2.5.0: a listing class over a hand-written override of an Init that hides the Init of a base with
+                            // injected fields "is this layout as well, not a chained one: without the base.Init call it is
+                            // KECS006". Without the error the class is chained without a word and those fields stay null
+                            // (2.4.0 and older), so a missing KECS006 is the defect itself.
+                            missingCall.Doc = DocInheritance + " (2.5.0: 'is this layout as well, not a chained one: without the base.Init call it is KECS006')";
+                            missingCall.Claim = "layout21-hidden-fields-250";
+                            missingCall.MissingIsDefect = true;
+                            missingCall.MissingWhy = "the class is chained to the override without a word, and the injected fields above the Init it overrides stay null";
+                        }
+                        return missingCall;
                     }
                     return new Expectation {
                         Kind = ExpKind.Works, Layout = $"2.1 layout ({why}) without base.Init over an explicit base IInitSystem.Init (the documented exception)",
@@ -617,10 +770,19 @@ namespace KenseiStand.Generator {
                     return WithReason(Reports("KECS006", $"2.1 layout ({why}) that overrides an OnInit hook the base Init calls", "layout21:" + shape + ":calls:hook-override",
                         DocInheritance + ", A base with its own OnInit (2.2.2)", "hook-layout21-222"), reasons);
                 }
+                if (captureBy != null && d.OnInitCallsBase && DivertedCallReported && Captures(captureBy.Init)
+                    && !IsExplicitKind(a.Init) && (VisibleFieldsAbove(d) || IsImplementation(a))) {
+                    // 2.5.0: "a base.Init(world, shared) that C# binds to another Init overload of a class in between (...)
+                    // does not run the base Init and is KECS006 like a missing call", where a missing call would be KECS006:
+                    // the base Init is the one the runner reaches, or a base has injected fields.
+                    return WithReason(Reports("KECS006", $"2.1 layout ({why}) whose base.Init call the Init overload of {captureBy.Plain} ({captureBy.Init}) takes",
+                        "layout21:" + shape + ":capture-" + captureBy.Init + ":calls-diverted",
+                        DocInheritance + " (2.5.0: a base.Init call that another Init overload takes is KECS006 like a missing call)", "layout21-call-diverted-250"), reasons);
+                }
                 if (captureBy != null) {
                     // The 2.1 layout has no generated base.Init call for the overload to take (and the
                     // program's own call binds to the overload); whether the overload rule of KECS006
-                    // applies here is not settled by the documents.
+                    // applies here is not settled by the documents (up to 2.4.0; 2.5.0 reports the call above).
                     return Either($"2.1 layout ({why}) with an Init overload in {captureBy.Plain} ({captureBy.Init})", "layout21:" + shape + ":capture-" + captureBy.Init + (d.OnInitCallsBase ? ":calls" : ""));
                 }
                 if (d.OnInitCallsBase) {
@@ -756,14 +918,14 @@ namespace KenseiStand.Generator {
             while (cur != null && !cur.IsGenerated && IsOverrideKind(cur.Init) && seen.Add(cur.Id)) {
                 cur = Renderer.NearestInit(_p, cur).Owner;
             }
-            if (cur == null || !cur.IsGenerated || IsAliasOnly(cur) || For(cur).Emitted == false) {
+            if (cur == null || !cur.IsGenerated || AliasIgnored(cur) || For(cur).Emitted == false) {
                 // No generated Init to override (the class gets none): nothing for KECS013 to say.
                 return null;
             }
-            if (cur.Asm == c.Asm || cur.Fields.Any(f => !f.Static && IsMetadataVisible(f.Access))) {
+            if (cur.Asm == c.Asm || cur.Fields.Any(f => f.Injected && IsMetadataVisible(f.Access))) {
                 return "expected";
             }
-            return _p.Ancestors(cur).Any(x => x.IsGenerated && x.Fields.Any(f => !f.Static && IsMetadataVisible(f.Access))) ? "either" : "documented-miss";
+            return _p.Ancestors(cur).Any(x => x.IsGenerated && x.Fields.Any(f => f.Injected && IsMetadataVisible(f.Access))) ? "either" : "documented-miss";
         }
 
         /// <summary> The generated class whose Init a hand-written override chain ends at (see <see cref="Kecs013Site"/>). </summary>

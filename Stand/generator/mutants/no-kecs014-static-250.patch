@@ -1,0 +1,18 @@
+Mutant: no-kecs014-static-250
+Kind: bug
+Since: 2.5.0
+Version-note: KECS014 exists from 2.5.0; re-cut after KECS015 took more arguments (events)
+Expect: R-MISSING-WARNING
+Why: Rollback of a 2.5.0 diagnostic: a static field with an injection attribute is skipped again without the warning KECS014, so the field stays null with nothing said (guide 2.5.0: 'A static field is left alone (warning KECS014)').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -229,7 +229,5 @@
+                     if (field.AssociatedSymbol is IPropertySymbol property) {
+                         _context.ReportDiagnostic(Diagnostic.Create(BackingField, property.Locations[0], "Property", property.Name, attribute,
+                             "an auto-property", $"declare a field with [{attribute}] and return it from the property"));
+-                    } else if (field.IsStatic && !field.IsImplicitlyDeclared) {
+-                        _context.ReportDiagnostic(Diagnostic.Create(StaticField, field.Locations[0], field.Name, attribute));
+                     }
+                 }

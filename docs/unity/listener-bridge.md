@@ -22,6 +22,10 @@ Subscribe and unsubscribe:
 
 <<< @/snippets/Guides/ListenerBridge.cs#subscribe{csharp}
 
+::: warning Name the listener interface
+`world.Subscribe(entity, enemyView)` compiles: C# infers `T` from the argument, which is the view's class, so the view is stored in a `Listeners<EnemyView>` and the system that walks `Listeners<IDamageListener>` never calls it. The same goes for `Unsubscribe` (the listener stays subscribed), `UnsubscribeLater` and `CreateWithListener`. No build reports it, with or without `KENSEI_DEBUG`: always write the interface, `world.Subscribe<IDamageListener>(entity, enemyView)`.
+:::
+
 Create an entity with a listener already attached:
 
 <<< @/snippets/Guides/ListenerBridge.cs#create{csharp}

@@ -139,6 +139,9 @@ namespace KenseiECS {
         /// <summary> Whether the profiler is currently recording. </summary>
         public static bool IsEnabled => _enabled;
 
+        /// <summary> The world being recorded (the one passed to <see cref="Enable"/>), or null while recording is stopped. For the Profiler window, which takes the entities' debug names from it. </summary>
+        internal static World RecordedWorld => _world;
+
         /// <summary> Whether to capture call stacks (expensive — default false). </summary>
         public static bool CaptureStacks { get; set; }
 

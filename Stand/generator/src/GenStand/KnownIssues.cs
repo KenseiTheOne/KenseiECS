@@ -4,7 +4,7 @@ using System.Linq;
 
 namespace KenseiStand.Generator {
     /// <summary>
-    /// Issues known from the 2.2.0 review (GN1-GN8) and found by the stand (NF1-NF5), recognised by
+    /// Issues known from the 2.2.0 review (GN1-GN8) and found by the stand (NF1-NF12), recognised by
     /// the mechanism and the place of a violation: rule and key (keys carry the mechanism, see
     /// <see cref="Oracle.CrashMechanism"/>) and, where one diagnostic code stands for several mechanisms,
     /// the layout shape of the class (<see cref="Violation.Place"/>), so that the same code in another
@@ -39,6 +39,10 @@ namespace KenseiStand.Generator {
                 Match = v => (v.Rule == "R-FIELDS-NULL" && !v.Question && v.Key.Contains("no-dispatch") && (v.Key.Contains("explicit-") || v.Key.Contains("not-impl-")))
                     || (v.Rule == "R-OTHER-KECS" && !v.Question && v.Key.StartsWith("OTHER|KECS012|KECS006|") && (v.Key.Contains("explicit-") || v.Key.Contains("not-impl-")))
                     || (v.Rule == "R-FALSE-KECS" && v.Key.StartsWith("FALSE|KECS012|layout21:") && (v.Key.Contains("explicit-") || v.Key.Contains("not-impl-")))
+                    // The same choice with an Init overload in between: the generator chains the class over a hand-written
+                    // override where the documents up to 2.4.0 describe the 2.1 layout, and reports the overload that would
+                    // take its base.Init (2.5.0 documents the chaining, claim chain-over-any-override-250).
+                    || (v.Rule == "R-FALSE-KECS" && v.Key.StartsWith("FALSE|KECS006|layout21:not-impl-") && v.Key.Contains(":explicit-exception"))
                     || (v.Rule == "R-GEN-WARNING" && v.Key == "GENWARN|CS0114|Init" && ExplicitPlace(v.Place)),
             },
             new KnownIssue {
@@ -115,6 +119,50 @@ namespace KenseiStand.Generator {
                 Title = "A derived class nested in its generated base: its partial OnInit hides the private OnInit of the base it can see, CS0108 in the generated code (a question: no document covers a hidden OnInit)",
                 Witnesses = new[] { "F-nested-in-base" },
                 Match = v => v.Rule == "R-GEN-WARNING" && v.Key.EndsWith("|OnInit|nested-in-base"),
+            },
+            new KnownIssue {
+                Id = "NF6", Severity = "medium",
+                Title = "[field: Pool] on an auto-property next to an injected field: the generated Init assigns the compiler-named backing field (this.<Name>k__BackingField), CS1001/CS0103 in the generated code and the build fails (2.4.0 and older; 2.5.0 leaves the backing field out with the warning KECS015)",
+                Witnesses = new[] { "F-field-target-next" },
+                Match = v => v.Rule == "R-GEN-ERROR" && v.Key.EndsWith("|backing-field"),
+            },
+            new KnownIssue {
+                Id = "NF7", Severity = "medium",
+                Title = "A system class that leaves the name Init to nobody (a field or property named Init next to injected fields, or a class named Init or OnInit): the generated Init or partial OnInit collides with it, CS0102/CS0542 in the generated code and the build fails (2.4.0 and older; 2.5.0 reports KECS018, and a class named OnInit gets its Init without the hook)",
+                Witnesses = new[] { "N-KECS018-field", "N-KECS018-property", "N-KECS018-class-name", "F-class-named-oninit" },
+                Match = v => v.Rule == "R-GEN-ERROR" && v.Key.EndsWith("|init-name"),
+            },
+            new KnownIssue {
+                Id = "NF8", Severity = "high",
+                Title = "An override of a base OnInit hook over a generated base whose own generated Init calls no base (its base is not a system, or has an abstract Init): the override is left to the base Init, which never calls it, and silently never runs (2.4.0 and older; 2.5.0 calls it from the derived class's generated Init)",
+                Witnesses = new[] { "F-hook-override-over-generated-nonsystem", "F-hook-override-over-generated-abstract", "F-hook-override-over-generated-nonsystem/lib", "F-hook-override-over-generated-abstract/lib" },
+                Match = v => v.Rule == "R-HOOK-ONCE" && v.Key.StartsWith("HOOK-RUNS|never|chain:gen"),
+            },
+            new KnownIssue {
+                Id = "NF9", Severity = "medium",
+                Title = "Hand-written overrides between generated classes are judged by the Init the compilation binds them to before the generated code exists: a second override in a row, or one over a generated base in the 2.1 layout, is a false KECS006 on the derived system (KECS006 instead of KECS012 when its OnInit calls base.Init), and over a generated base with its own error a second KECS006 (2.4.0 and older)",
+                Witnesses = new[] { "F-hand-two-overrides-generated-below", "F-hand-two-overrides-generated-below-call", "F-hand-override-over-layout21-generated", "N-cascade-over-hand-override", "N-cascade-over-two-hand-overrides" },
+                Match = v => (v.Rule == "R-FALSE-KECS" && v.Key.StartsWith("FALSE|KECS006|chain:hand-PublicOverride"))
+                    || (v.Rule == "R-OTHER-KECS" && v.Key.StartsWith("OTHER|KECS006|KECS012|chain:hand-PublicOverride"))
+                    || (v.Rule == "R-CASCADE" && (v.Message ?? "").Contains("below the hand-written")),
+            },
+            new KnownIssue {
+                Id = "NF10", Severity = "medium",
+                Title = "2.1 layout whose base.Init(world, shared) in OnInit is bound by C# to another Init overload of a class in between (Init(in World, SharedData), Init(World, object), ...): the base Init the runner used to reach never runs, without a diagnostic (a contract question up to 2.4.0; 2.5.0 reports KECS006)",
+                Witnesses = new[] { "N-KECS006-layout21-call-diverted", "N-KECS006-layout21-call-diverted-fields" },
+                Match = v => v.Key.StartsWith("NULLQ|diverted|either:layout21:") || v.Key.Contains(":calls-diverted"),
+            },
+            new KnownIssue {
+                Id = "NF11", Severity = "high",
+                Title = "A class that lists IInitSystem over a hand-written override of an Init that hides the Init of a generated base (public new virtual void Init in a class between, overridden further down) is chained to the override without a word: the injected fields of that base stay null unless the hiding Init calls its own base (2.4.0 and older, where the missing KECS006 is only a question; 2.5.0 makes it the 2.1 layout, KECS006 without the base.Init call)",
+                Witnesses = new[] { "F-list-over-override-of-hiding-init/nocall", "F-list-over-override-of-hiding-init/call" },
+                Match = v => v.Rule == "R-MISSING-KECS" && v.Key.StartsWith("MISSINGKECS|KECS006|layout21:not-impl-PublicOverride") && v.Key.Contains(":nocall:visible-fields"),
+            },
+            new KnownIssue {
+                Id = "NF12", Severity = "high",
+                Title = "A type in [Inc], [Exc] or [Any] that the compilation cannot resolve when the generator runs (a typo, or a component that another source generator adds), in the usual params form [Inc(typeof(X))]: the generator throws (InvalidOperationException: TypedConstant is not an array), CS8785, and no system of the assembly gets its Init (2.4.0 and older)",
+                Witnesses = new[] { "F-late-type-inc", "F-late-type-mixed" },
+                Match = v => v.Rule is "R-CRASH" or "R-FIELDS-NULL" && v.Key.EndsWith("|unresolved-type"),
             },
         };
 

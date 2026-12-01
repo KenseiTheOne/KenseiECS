@@ -899,6 +899,21 @@ namespace Stand.Contracts {
             new DiagClaim { Id = "unsub-later/clear-drops", Since = "2.3.0", Quote = "World.Clear drops the queue", Phrases = new[] { "World.Clear drops the queue", "Clear drops the queued removals" } },
             new DiagClaim { Id = "unsub-later/destroyed-world-noop", Since = "2.3.0", Quote = "on a destroyed world the call does nothing", Phrases = new[] { "on a destroyed world the call does nothing" } },
             new DiagClaim { Id = "unsub-later/dying-entity", Since = "2.3.0", Quote = "A listener may call it while its entity is being destroyed", Phrases = new[] { "A listener may call it while its entity is being destroyed", "A listener may call it while its entity's own DestroyEntity runs" } },
+            // The findings of the 2.4.0 review of the core (DiagnosticsReview240). A promise of 2.5.0
+            // is written as since 2.5.0: on 2.4.0 and older its violation is a question.
+            new DiagClaim { Id = "snapshot/dead-handle-stays-dead", Since = "2.1.0", Quote = "WorldSerializer: Entities keep their index and generation, so Entity values stored inside components stay valid after a round trip (after 2.4.0: a handle that was dead when the world was saved stays dead)", Phrases = new[] { "Entity values stored inside components stay valid after a round trip", "a handle that was dead when the world was saved stays dead" } },
+            new DiagClaim { Id = "load/listener-destroys-entity", Since = "2.5.0", Quote = "WorldSerializer: If one destroys an entity that is being restored, the components of that entity not restored yet are skipped (they go neither to the freed slot nor to an entity the listener created in it)", Phrases = new[] { "the components of that entity not restored yet are skipped" } },
+            new DiagClaim { Id = "load/listener-derives-component", Since = "2.5.0", Quote = "WorldSerializer: A component that a listener has already added to a restored entity when its stored value arrives is overwritten with that value, without a second OnAdded", Phrases = new[] { "when its stored value arrives is overwritten with that value" } },
+            new DiagClaim { Id = "throw/filter-listener-on-remove", Since = "2.2.0", Quote = "world-events.md: If a listener throws, the exception propagates after the operation is brought to a consistent state", Phrases = new[] { "the exception propagates after the operation is brought to a consistent state" } },
+            new DiagClaim { Id = "throw/filter-listener-on-add", Since = "2.2.0", Quote = "world-events.md: If a listener throws, the exception propagates after the operation is brought to a consistent state", Phrases = new[] { "the exception propagates after the operation is brought to a consistent state" } },
+            new DiagClaim { Id = "throw/world-listener-last-component", Since = "2.2.0", Quote = "world-events.md: If a listener throws, the exception propagates after the operation is brought to a consistent state", Phrases = new[] { "the exception propagates after the operation is brought to a consistent state" } },
+            new DiagClaim { Id = "throw/autoreset-group-member", Since = "2.1.0", Quote = "groups.md: Membership is exact and follows Add/Remove/DestroyEntity/Clear", Phrases = new[] { "Membership is exact and follows Add/Remove/DestroyEntity/Clear" } },
+            new DiagClaim { Id = "undo/filter-listener-removes-on-enter", Since = "2.2.2", Quote = "architecture.md: A listener that removes the component again ends the Add for everyone after it", Phrases = new[] { "A listener that removes the component again ends the Add for everyone after it" } },
+            new DiagClaim { Id = "undo/world-listener-removes-on-added", Since = "2.2.2", Quote = "architecture.md: A listener that removes the component again ends the Add for everyone after it", Phrases = new[] { "A listener that removes the component again ends the Add for everyone after it" } },
+            new DiagClaim { Id = "undo/filter-listener-adds-back-on-leave", Since = "2.5.0", Quote = "CHANGELOG: a listener that adds the component back in OnEntityRemoved or OnComponentRemoved ends the removal for the listeners after it", Phrases = new[] { "ends the removal for the listeners after it" } },
+            new DiagClaim { Id = "change-version/wrap", Since = "2.1.0", Quote = "change-tracking.md: a consumer sees exactly the changes made since its own last run, whatever the system order", Phrases = new[] { "a consumer sees exactly the changes made since its own last run" } },
+            new DiagClaim { Id = "playback/recorded-during-playback", Since = "2.5.0", Quote = "CommandBuffer.Playback: Commands that a listener records into this buffer while it is played back are applied by the same Playback, after the ones recorded before", Phrases = new[] { "while it is played back are applied by the same Playback" } },
+            new DiagClaim { Id = "run/cleanup-after-system-throws", Since = "2.1.0", Quote = "runner.md: Cleanup runs even if a system throws (systems after the failing one are skipped that frame)", Phrases = new[] { "Cleanup runs even if a system throws" } },
             new DiagClaim { Id = "leak/destroy-nulls", Since = "2.1.1", Quote = "World.Destroy: Fully destroy the world. Nulls all internal references so GC can collect.", Phrases = new[] { "Nulls all internal references so GC can collect" } },
         }.ToDictionary(c => c.Id);
 
@@ -1110,6 +1125,19 @@ namespace Stand.Contracts {
                 model.Diagnostics.Add(new Finding { Id = "diag:" + p.Id, Kind = "diagnostic", Class = "stand", Rule = "inconclusive", Severity = "info", Title = p.Id + ": " + p.Note, Detail = p.Observed });
             }
 
+            // The findings of the 2.4.0 review of the core (DiagnosticsReview240).
+            foreach (var p in (diag.Review240 ?? new List<ContractProbe>()).Where(x => x.Status == "violated" || x.Status == "ok")) {
+                var dc = DiagClaims[p.Id];
+                var act = Act(policy, p.Id);
+                Count(p.Id, p.Status == "violated");
+                if (p.Status == "ok") {
+                    continue;
+                }
+                var f = ProbeFinding(o, p, p.Id.Replace('/', ':'), Review240Member(p.Area), "review-240", "The promise does not hold: " + p.Expected, Params(p.Id));
+                WriteProbeRepro(o, f, p, Decide(f, act, dc.Quote, dc.Since));
+                Add(f);
+            }
+
             // References kept after World.Destroy.
             if (diag.Leak != null && diag.Leak.Status == "leak") {
                 var dc = DiagClaims["leak/destroy-nulls"];
@@ -1135,6 +1163,19 @@ namespace Stand.Contracts {
                 var act = Act(policy, dc.Id);
                 used.TryGetValue(dc.Id, out var c);
                 model.Claims.Add(new ClaimStat { Id = dc.Id, Kind = "Diagnostic", Quote = dc.Quote, Since = dc.Since, State = act.State, ActiveAt = act.Where, Cases = c.Cases, Violations = c.Violations });
+            }
+        }
+
+        // The member a probe of DiagnosticsReview240 is about, by its area.
+        private static string Review240Member(string area) {
+            switch (area) {
+                case "snapshot": return "WorldSerializer.Load(World, Stream)";
+                case "load-listeners": return "WorldSerializer.Load(World, Stream)";
+                case "listener-throws": return "World.Add/Remove";
+                case "listener-undoes": return "World.Add/Remove";
+                case "change-version": return "ComponentPool<T>.ChangedSince(int, int)";
+                case "command-buffer": return "CommandBuffer.Playback(World)";
+                default: return "SystemsRunner.Run()";
             }
         }
 

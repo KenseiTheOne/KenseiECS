@@ -1,0 +1,16 @@
+Mutant: override-of-generated-unseen-250
+Kind: bug
+Since: 2.5.0
+Version-note: the lookup of the generated Init a hand-written override ends at exists from 2.5.0
+Expect: R-FALSE-KECS, R-OTHER-KECS, R-CASCADE
+Why: Rollback of a 2.5.0 fix (NF9): a hand-written override between generated classes is judged by the Init the compilation binds it to before the generated code exists, so a second override in a row (or one over a generated base in the 2.1 layout) is a false KECS006 on the derived system, KECS006 instead of KECS012 when its OnInit calls base.Init, and a second KECS006 below a generated base with its own error, as up to 2.4.0 (guide 2.5.0: 'Hand-written classes between two generated systems may override Init themselves, any number of them in a row').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -340,5 +340,5 @@
+                     // override to whatever lies above the generated class, so the generated class decides.
+-                    var overridden = init.IsOverride ? GeneratedInitOverriddenBy(current) : null;
++                    INamedTypeSymbol overridden = null;
+                     if (overridden != null) {
+                         var basePlan = GetPlan(overridden);

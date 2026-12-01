@@ -16,7 +16,8 @@ The stand only finds; it fixes nothing. Its one rule:
 > written promise forbids is a **question** to the contract, never a defect; behaviour that the documents
 > describe is **documented**; a change against the baseline that breaks no promise is a **regression**.
 
-The catalog of known problems with their status on 2.2.0 and on the 2.2.2 candidate: [CATALOG.md](CATALOG.md).
+The catalog of known problems with their status on 2.2.0 and on the working copy (and the totals of 2.4.0, whose review added
+RV1-RV7): [CATALOG.md](CATALOG.md).
 
 - [Quick start](#quick-start)
 - [What the stand catches](#what-the-stand-catches)
@@ -96,10 +97,11 @@ fuzz-core, alloc, unity), so a broken build shows in seconds.
 | A debug check that lets a user error through | a stale handle under `KENSEI_DEBUG` passes while another entity is being destroyed | fuzz-core (dbg) | W6 |
 | Lifecycle and misuse of the API | state broken after an exception, an exception of the wrong type, references kept after `Destroy`, spans after `Reserve` | contracts | G1, G2, WL1, C-LOAD, C-ADD-REJECT, Q-SPAN-RESERVE |
 | The 2.3.0 reserve and deferred unsubscribe | `Filter.ReservedCount` taken from the types (the smallest Inc reserve, the sum of the Any reserves, the cap at `ReservedEntities`, any order of the calls, the cap of the obsolete `World.Reserve`); `World.UnsubscribeLater` (the outermost `Run`, a nested runner, a phase on its own, `NextTick`, a destroyed or reused entity, `Clear`, a destroyed world, a dying entity) | contracts | the 2.3.0 mutants |
+| The findings of the 2.4.0 review of the core | a snapshot and the generations of free slots; `WorldSerializer.Load` with listeners that destroy a restored entity or derive a stored component; a listener or `AutoReset` that throws in the middle of an `Add` or `Remove`; a listener that undoes the change the listeners after it are still told about; the change counter past `int.MaxValue`; a `CommandBuffer` written during its `Playback`; the OneFrame cleanup of a `Run` whose system threw | contracts (fuzz-core follows the dispatch rule in its model) | RV1-RV7 |
 | Quality of diagnostics | an `[Obsolete]` text that contradicts the behaviour, `StorageGrown` owners that cannot be told apart, a missing signal | contracts | G3, G4, G5 |
 | Allocations and memory | a regression against the baseline, an allocation where the docs promise 0 B, the cost of `Reserve`, the 2.3.0 reserve for the peak (`ReserveEntities` and the hot pools, filters created afterwards) and a type nothing reserved (it grows, it is not counted), "green locally, red in CI" | alloc | A1-A5, A-PROFILER, A-FILTER-DENSE |
 | The contract of SystemsRunner and EcsBootstrap | the `Init` rollback, a runner in two slots, phase names, `Shared` | runner | R1-R4, R-SHARED, R-DUPNAME |
-| The source generator | silent non-injection, a false or missing KECS diagnostic, errors and warnings in `.g.cs`, a crashing generator, a lost compiler signal across versions, the documented upgrade changing the order | generator | GN1-GN8, NF1-NF5 |
+| The source generator | silent non-injection, a false or missing KECS diagnostic, errors and warnings in `.g.cs`, a crashing generator, a lost compiler signal across versions, the documented upgrade changing the order | generator | GN1-GN8, NF1-NF12 |
 | The Unity build pipeline and runtime | `#error` and the guard in content and Development builds, a way around the guard, `EcsEntityView.Spawn` | unity | U1, U-DEVDEFINE, U-SPAWN-NESTED |
 
 Examples (full repros: the links in [CATALOG.md](CATALOG.md)):
@@ -150,7 +152,7 @@ missing says so instead of failing. The flags of each module are in the header o
 | module | what it does | details |
 |---|---|---|
 | **fuzz-core** | Model-based random tester of the core. The reference is a small ECS on dictionaries that follows the documented contract (orders from `docs/architecture.md`). Random scenarios: `CreateEntity`, `Add`/`Remove`, `ref` writes, `CopyEntity`, `CommandBuffer`, `AddEvent`/`EventBuffer`, OneFrame cleanup, `Warmup`, filters; listeners of three kinds react with nested operations. After every operation the world and the model are compared: outcome, every callback in order, filters, internal consistency, list ownership. Workers are separate processes, so a stack overflow or a hang is caught with its seed. `--quick` runs a fixed set of 30 000 seeds, so two trees compare seed by seed. Families are assigned by mechanism facts, not by rule. | [fuzz-core/README.md](fuzz-core/README.md) |
-| **contracts** | The matrix "public member x scenario" (destroyed world, destroyed and re-initialized runner, stale handles, `Entity.Null`, negative and huge arguments, `null`) with the outcome class of every cell and a probe of the state after every call; promises outside the matrix (`[Obsolete]` texts, `StorageGrown` owners, the `FirstGrowthAfterReserve` contract, `Filter.Entities` spans around `Reserve`, references kept by `World.Destroy`; since 2.3.0 the reserve a filter takes from its types and `World.UnsubscribeLater`). | [contracts/README.md](contracts/README.md) |
+| **contracts** | The matrix "public member x scenario" (destroyed world, destroyed and re-initialized runner, stale handles, `Entity.Null`, negative and huge arguments, `null`) with the outcome class of every cell and a probe of the state after every call; promises outside the matrix (`[Obsolete]` texts, `StorageGrown` owners, the `FirstGrowthAfterReserve` contract, `Filter.Entities` spans around `Reserve`, references kept by `World.Destroy`; since 2.3.0 the reserve a filter takes from its types and `World.UnsubscribeLater`; the findings of the 2.4.0 review of the core, RV1-RV7, as probes that run on every tree). | [contracts/README.md](contracts/README.md) |
 | **alloc** | Allocations and memory on .NET 10 and the official .NET 8 runtime: bytes per operation and one-time bytes, a fresh process per scenario, confirming runs, the cause of one-time bytes established by experiment (`--pretouch-type-names`, `--run-cctors-of`), the first growth of pools and filters, the 2.3.0 reserve for the peak (`ReserveEntities` and the hot pools, filters created afterwards: 0 B) and a type nothing reserved (it grows; not counted in `GrowthsAfterReserve`), memory of `Reserve` for 100-1000 types. Against the baseline (default v2.1.1); differences that only JIT tiering explains are left out. `--ci-parity` runs the package's test projects on .NET 8 as CI does. | [alloc/README.md](alloc/README.md) |
 | **runner** | Random `SystemsRunner` trees (groups, phases, a runner in two slots, a failing `Init`, a throwing `Destroy`, `cleanWhenDisabled`) against an executable model of the contract, plus targeted scenarios; `EcsBootstrap` is compiled as is against minimal `UnityEngine` stubs. `--contract-version X.Y.Z` judges a tree by the contract of another version (the rules decided for 2.2.2 already exist). | [runner/README.md](runner/README.md) |
 | **generator** | A systematic catalog of about 300 inheritance layouts and random programs -> `CSharpGeneratorDriver` -> compile -> load into a collectible `AssemblyLoadContext` -> `SystemsRunner.Init`. The oracle is a model of the documents: diagnostics, a clean `.g.cs`, every field injected with what the documented call returns, the `Init` order. Cross-version rules run programs on the 2.1 line and on the baseline too: the documented upgrade must keep the order (GN7), a compiler error must not turn into silence (GN8). | [generator/README.md](generator/README.md) |
@@ -182,7 +184,10 @@ allocation of the library: alloc reports it as `test-artifact`, and the summary 
 package's test suite: a red CI blocks a release).
 
 **Must-catch entries.** The 27 problems that the game project and the Windows review found on 2.2.0 (G1-G5, W1-W6,
-R1-R4, GN1-GN6, A1-A5, U1) carry `"mustCatchOn": "2.2.0"` in `catalog.json`. The summary of a 2.2.0 tree checks that
+R1-R4, GN1-GN6, A1-A5, U1) carry `"mustCatchOn": "2.2.0"` in `catalog.json`, and the seven findings of the review of the core of
+2.4.0 (RV1-RV7) carry `"mustCatchOn": "2.4.0"`: the summary of a 2.4.0 tree checks them the same way. A working copy whose
+CHANGELOG has unreleased changes on top of that version is the next release in the making and is not held to the check:
+there those problems should be gone, and the section "Against &lt;baseline&gt;" lists them as fixed. The summary of a 2.2.0 tree checks that
 the stand catches every one of them and says so at the top ("Must-catch entries of 2.2.0: 27 of 27 caught") and in a
 section of its own. Caught means not absent and not not-run: defect, regression, question and documented all count,
 a documented status only with a quote that is real text of the tree's documents (its XML docs, `docs/`,
@@ -295,10 +300,10 @@ random search and turns a bug found once into a deterministic check:
 | module | corpus | what is in it |
 |---|---|---|
 | fuzz-core | `Stand/fuzz-core/corpus/*.json` | shrunk scenarios (seed, layout, listeners, operations) with the family and rule that must fire, or the contract question that must be met; statuses `reproduces`, `passes` (fixed), `fails-differently`, `skipped`, `question-met` |
-| contracts | `src/Matrix.cs` (`Matrix.Curated`), `src/Known.cs` | curated cases and the known problems (G1-G5, WL1, C-LOAD, C-ADD-REJECT, C-FILTER-DESTROYED) with how to recognise them |
+| contracts | `src/Matrix.cs` (`Matrix.Curated`), `src/Known.cs`, `src/DiagnosticsReview240.cs` | curated cases and the known problems (G1-G5, WL1, C-LOAD, C-ADD-REJECT, C-FILTER-DESTROYED, RV1-RV7) with how to recognise them; the probes of the 2.4.0 review findings, each with the promise it rests on (`DiagClaims` in `src/Program.cs`) |
 | alloc | `Probe/Scenarios.*.cs`, `tools/repro.py`, `watchlist()` in `tools/analyze.py` | the measured scenarios, repro templates, canaries for A1-A5, A-PROFILER, A-FILTER-DENSE |
 | runner | `src/Scenarios.cs`, `src/CustomScenarios.cs`, `src/BootstrapScenarios.cs`, `src/Rules.cs` | targeted scenarios and rules linked to R1-R4, R-SHARED, R-DUPNAME |
-| generator | `src/GenStand/Catalog.cs`, `src/GenStand/KnownIssues.cs` | the layout catalog (runs in `--quick` too) and the recognition of GN1-GN8, NF1-NF5 |
+| generator | `src/GenStand/Catalog.cs`, `src/GenStand/KnownIssues.cs` | the layout catalog (runs in `--quick` too) and the recognition of GN1-GN8, NF1-NF12 |
 | unity | `cases.json`, `rules.json`, `known.json` | cases with the expected outcome, rules with quotes of the documents, the recognition of U1 and U-SPAWN-NESTED |
 
 The layer across modules is `Stand/summary/catalog.json`: an entry per known problem with how to recognise it in
@@ -376,12 +381,23 @@ run depth). The 2.3.0 promises have mutants of their own (`Since: 2.3.0`): contr
 its types, `UnsubscribeLater`), alloc 2 (a filter created after the reserve, an unreserved growth counted). The 2.3.1 work in
 progress moved `SystemsRunner.Run` once more (the loop into `RunSystems`, the exit split into `ExitRun` and
 `ExitRunAfterFailure`): the four `-230` mutants of that code stop at 2.3.0 and `-231` twins take over (runner 3, contracts
-`nov-unsub-phase-skipped-231`). Every module copies the tree into fresh files (new modification times) and gives its builds labels that
+`nov-unsub-phase-skipped-231`). 2.5.0 moved the OneFrame cleanup of `RunSystems` into its protected region
+(a cleanup that throws no longer hides the system's exception): the three runner `-231` mutants stop at 2.4.0 and `-250` twins take
+over, and so do `-250` twins of the two fuzz-core mutants of the filter and world dispatch loops, which now end at a listener that
+undoes the change (`nov-world-compadded-live-array`, `nov-filter-leave-live-array`). The same release rewrote `SystemsRunner.Destroy`,
+`CleanSkipped` and the end of `Init` (runner `destroy-forward-order`, `rollback-wraps-original-222`, `skip-cleanup-no-cascade-222`
+stop at 2.4.0, `-250` twins take over), `World.Clear` (contracts `nov-unsub-clear-keeps-230` and its `-250` twin) and other
+lines of `World` and `ComponentPool` (contracts `-250` twins of `nov-copy-dead-leaks-entity`, `nov-unsub-every-run`,
+`nov-unsub-nexttick-skips`). 2.5.0 also changed which typed listeners an `Add` tells (the ones subscribed when it starts: a listener
+hears the changes that happen after it subscribed), so the three fuzz-core mutants of that dispatch (`nov-typed-added-live-array-222`,
+`rev-add-stale-ref-222`, `rev-typed-added-early-capture-222`) stop at 2.4.0 with `-250` twins, and `rev-typed-added-late-subscriber-250`
+rolls the new rule back. Every module copies the tree into fresh files (new modification times) and gives its builds labels that
 name the tree, so a self-test never runs a binary built from another tree.
 
-Current sets: fuzz-core 20 (12 for 2.2.2 and 2.3.0, 13 for 2.2.1; and 4 rollbacks of 2.2.1 fixes it lists as out of its
-scope: they live in code it does not exercise), contracts 32 (26 for 2.3.0 and for 2.3.1, 13 for 2.2.2), alloc 8 (6 for
-2.3.0, 4 for 2.2.2), runner 68 (33 for 2.3.0, 2.3.1 and 2.2.2, 43 for 2.2.1), generator 18 (12 for each), unity 7 (6 for 2.2.2 and 2.3.0).
+Current sets: fuzz-core 27 (12 for 2.2.2 to 2.4.0, 13 for 2.5.0 and for 2.2.1; and 4 rollbacks of 2.2.1 fixes it lists as out of its
+scope: they live in code it does not exercise), contracts 45 (26 for 2.3.0, 2.3.1 and 2.4.0, 13 for 2.2.2; on 2.5.0 27 in release and 33 under KENSEI_DEBUG, among them
+8 `Since: 2.5.0` that roll back the fixes made after 2.4.0 for RV1-RV7 and apply to a tree whose CHANGELOG has them), alloc 8 (6 for
+2.3.0, 4 for 2.2.2), runner 76 (33 for 2.3.0, 2.3.1, 2.4.0 and 2.2.2, 31 for 2.5.0 in release and 32 under KENSEI_DEBUG, 43 for 2.2.1), generator 36 (12 for every version up to 2.4.0, 25 for 2.5.0: 18 are `Since: 2.5.0`, among them the five that roll back the fixes of NF8 to NF12), unity 7 (6 for 2.2.2 and 2.3.0).
 Every fix listed in the 2.2.1 CHANGELOG is rolled back by a mutant: G1, G2, G3 and G5 in contracts, A1 in alloc, U1 and
 U-DEVDEFINE in unity; alloc also rolls back the test fix behind A5, contracts breaks the new `FirstGrowthAfterReserve`
 contract, and runner the newly documented start state of a group.

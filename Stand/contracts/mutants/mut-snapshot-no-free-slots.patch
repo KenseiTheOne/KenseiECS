@@ -1,0 +1,22 @@
+Mutant: mut-snapshot-no-free-slots
+Kind: bug
+Since: 2.5.0
+Version-note: rolls back a fix of 2.5.0 (CHANGELOG [Unreleased]); 2.4.0 and older trees have the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.4.0 (review of the core)
+Configs: rel, dbg
+Expect: known RV1 found
+Expect: defect snapshot:dead-handle-stays-dead repro-verified
+Why: Load forgets the saved world's high-water mark, so the slots that were free at Save are not free in the restored world: the next entity takes one as a new slot, with the generation of the entity destroyed there, and the dead handle names it
+
+diff --git a/KenseiECS/Core/Serialization/WorldSerializer.cs b/KenseiECS/Core/Serialization/WorldSerializer.cs
+--- a/KenseiECS/Core/Serialization/WorldSerializer.cs
++++ b/KenseiECS/Core/Serialization/WorldSerializer.cs
+@@ -322,7 +322,7 @@
+                         world.RestoreFreeSlot(index, generation, false, slotCount, ownSlots);
+                     }
+                 }
+-                world.FinishRestore(tick, slotCount, _freeList, freeCount, _listedFree, _kept, keptCount);
++                world.FinishRestore(tick, 0, _freeList, 0, _listedFree, _kept, keptCount);
+ 
+                 // A listener of a restored component may destroy the entity or add other components
+                 // to it; ReadComponent tells by the generation restored into the slot.

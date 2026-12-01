@@ -24,7 +24,7 @@ The package ships two assembly definitions, `KenseiECS` and `KenseiECS.Editor`; 
 The package also contains the `Samples~/BasicGame` sample (Package Manager -> Samples); see [BasicGame Sample](../unity/sample.md).
 
 ::: tip IL2CPP
-IL2CPP builds are supported. The hot types carry `Il2CppSetOption` to drop null and bounds checks, the `IAutoReset`/`IAutoCopy` bridges avoid runtime generic instantiation, and nothing uses `Reflection.Emit` or runtime code generation. Burst is not supported: `World`, pools and filters are managed classes. See the [FAQ](../faq.md#does-it-work-with-il2cpp-with-burst).
+IL2CPP builds are supported. The hot types carry `Il2CppSetOption` to drop null and bounds checks, the `IAutoReset`/`IAutoCopy` bridges avoid runtime generic instantiation, and nothing uses `Reflection.Emit` or runtime code generation. Every **Managed Stripping Level** works: the pool calls `IAutoReset<T>.AutoReset` and `IAutoCopy<T>.AutoCopy` through the interface, with no reflection, so stripping keeps them together with your implementations; no `link.xml` is needed. Up to 2.4.0 the pool found them through reflection, and the levels **Medium** and **High** removed these methods (on Mono and on IL2CPP), and creating the pool of any component that implements `IAutoReset` or `IAutoCopy` then threw in the player; that includes the package's own `EventBuffer<T>` and `Listeners<T>`, so the first `world.AddEvent` or `world.Subscribe` failed. On those versions use **Minimal** or **Low**. Burst is not supported: `World`, pools and filters are managed classes. See the [FAQ](../faq.md#does-it-work-with-il2cpp-with-burst).
 :::
 
 ## .NET

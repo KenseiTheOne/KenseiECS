@@ -1,0 +1,18 @@
+Mutant: nov-gen-exc-dropped-250
+Kind: bug
+Since: 2.5.0
+Version-note: the 2.5.0 generator; nov-gen-exc-dropped-222 is the same mutant for 2.2.2 to 2.4.0
+Expect: R-WRONG-INJECTION
+Why: Same class in a new place (completeness critique): silent wrong injection, the [Exc] constraints are not emitted and the filter field gets Inc/Any only. Not null, not a diagnostic: only the value check sees it.
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -1320,7 +1320,6 @@
+                     }
+                     var call = new StringBuilder("world.Filter()");
+                     AppendTypeCalls(call, "Inc", incTypes);
+-                    AppendTypeCalls(call, "Exc", excTypes);
+                     AppendTypeCalls(call, "Any", anyTypes);
+                     call.Append(".End()");
+                     lines.Add($"{target} = {call};");

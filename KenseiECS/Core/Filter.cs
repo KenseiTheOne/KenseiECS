@@ -80,6 +80,24 @@ namespace KenseiECS {
         // Copy-on-write, null when nobody listens.
         private IFilterListener[] _listeners;
 
+        // Notifications in progress, innermost last (Notify). Allocated with the first listener; indexed
+        // again after every callback, since a nested notification may grow it.
+        private struct NotifyFrame {
+            public int Entity;
+            // Position in the listeners being told of the one being told.
+            public int Told;
+            // The listener array when the entity entered or left (the notification began), once a
+            // listener subscribed or unsubscribed since (AddListener and RemoveListener set it); null
+            // while _listeners is still that array.
+            public IFilterListener[] Base;
+            // The listeners being told when they are not simply Base (a notification nested in one
+            // whose listeners changed); null while they are.
+            public IFilterListener[] Listeners;
+        }
+
+        private NotifyFrame[] _notify;
+        private int _notifyDepth;
+
         // The highest count passed to Reserve, and the reserve taken from the reserves of the filter's
         // component types (World.DerivedFilterReserve). The filter is reserved for the larger one. Read
         // when the filter or one of its types is reserved and when the world reserves entity slots,
@@ -94,6 +112,22 @@ namespace KenseiECS {
         // into a slot < cursor makes that enumerator visit it twice.
         private int[] _debugCursors = new int[4];
         private int _debugIterators;
+        // Raised when the world releases the guard of enumerators that were never disposed
+        // (ReleaseIterationGuard): an enumerator of an earlier epoch no longer owns a cursor.
+        private int _debugGuardEpoch;
+
+        // At a point where no loop over the filter can be running (World.NextTick and the end of the
+        // outermost SystemsRunner.Run): an iteration still registered belongs to an enumerator that
+        // was driven by hand and never disposed. Its guard is dropped, so later removals are not
+        // checked against a cursor nobody moves. Returns how many were dropped.
+        internal int ReleaseIterationGuard() {
+            int held = _debugIterators;
+            if (held != 0) {
+                _debugIterators = 0;
+                _debugGuardEpoch++;
+            }
+            return held;
+        }
 #endif
 
         /// <summary> Number of entities currently matching. </summary>
@@ -283,6 +317,9 @@ namespace KenseiECS {
 
         /// <summary> Register a listener notified when entities enter or leave this filter. </summary>
         public void AddListener(IFilterListener listener) {
+            if (_notify == null) {
+                GrowNotify();
+            }
             if (_listeners == null && _world != null) {
                 _world.OnFilterListening(this, 1);
             }
@@ -290,6 +327,7 @@ namespace KenseiECS {
             var grown = new IFilterListener[old.Length + 1];
             Array.Copy(old, grown, old.Length);
             grown[old.Length] = listener;
+            KeepNotifiedArray(old);
             _listeners = grown;
         }
 
@@ -303,6 +341,7 @@ namespace KenseiECS {
             if (idx < 0) {
                 return;
             }
+            KeepNotifiedArray(old);
             if (old.Length == 1) {
                 _listeners = null;
                 if (_world != null) {
@@ -315,6 +354,16 @@ namespace KenseiECS {
             Array.Copy(old, 0, shrunk, 0, idx);
             Array.Copy(old, idx + 1, shrunk, idx, old.Length - idx - 1);
             _listeners = shrunk;
+        }
+
+        // The listener array is about to be replaced: the notifications in progress that tell the
+        // current one keep it.
+        private void KeepNotifiedArray(IFilterListener[] current) {
+            for (int f = 0; f < _notifyDepth; f++) {
+                if (_notify[f].Base == null) {
+                    _notify[f].Base = current;
+                }
+            }
         }
 
         /// <summary>
@@ -347,7 +396,7 @@ namespace KenseiECS {
 
             var listeners = _listeners;
             if (listeners != null) {
-                NotifyAdded(listeners, entityIndex);
+                Notify(listeners, entityIndex, true);
                 return true;
             }
             return false;
@@ -377,9 +426,10 @@ namespace KenseiECS {
             int lastIdx = _count;
 
 #if KENSEI_DEBUG
-            if (_debugIterators > 0) {
-                CheckRemovalDuringIteration(entityIndex, denseIdx, lastIdx);
-            }
+            // Checked against the running loops before the swap-remove, reported after it: see
+            // ReportRemovalDuringIteration.
+            bool visitsTwice = _debugIterators > 0 && RemovalVisitsTwice(denseIdx, lastIdx);
+            int movedEntity = visitsTwice ? _denseEntities[lastIdx] : -1;
 #endif
 
             var dense = _denseEntities;
@@ -393,12 +443,46 @@ namespace KenseiECS {
             slotRef = -1;
             _count = lastIdx - 1;
 
+#if KENSEI_DEBUG
+            if (visitsTwice) {
+                ReportRemovalDuringIteration(entityIndex, movedEntity);
+            }
+#endif
+
             var listeners = _listeners;
             if (listeners != null) {
-                NotifyRemoved(listeners, entityIndex);
+                Notify(listeners, entityIndex, false);
                 return true;
             }
             return false;
+        }
+
+        // AddEntity or RemoveEntity without the listeners. Only for World.SettleAfterListenerThrew, to
+        // finish a structural change after a listener of it threw: the filters the update had not
+        // reached must agree with the entity before the exception leaves, and that exception ends the
+        // notifications of the change. No user code runs while the listeners are set aside.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal void SetMemberQuietly(int entityIndex, bool member) {
+            var listeners = _listeners;
+            _listeners = null;
+#if KENSEI_DEBUG
+            // Nor does the removal-during-iteration check: an exception is already on its way out,
+            // and a second one thrown from here would leave the settling half done.
+            int iterators = _debugIterators;
+            _debugIterators = 0;
+#endif
+            try {
+                if (member) {
+                    AddEntity(entityIndex);
+                } else {
+                    RemoveEntity(entityIndex);
+                }
+            } finally {
+                _listeners = listeners;
+#if KENSEI_DEBUG
+                _debugIterators = iterators;
+#endif
+            }
         }
 
         /// <summary> Remove all entities from filter. Used by World.Clear(). Fires no listener events. </summary>
@@ -456,6 +540,7 @@ namespace KenseiECS {
             private int _current;
 #if KENSEI_DEBUG
             private readonly int _debugDepth;
+            private readonly int _debugEpoch;
 #endif
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -465,6 +550,7 @@ namespace KenseiECS {
                 _index = filter._count + 1;  // start past the last 1-based slot
                 _current = 0;
 #if KENSEI_DEBUG
+                _debugEpoch = filter._debugGuardEpoch;
                 _debugDepth = filter._debugIterators++;
                 if (_debugDepth == filter._debugCursors.Length) {
                     Array.Resize(ref filter._debugCursors, _debugDepth * 2);
@@ -518,7 +604,9 @@ namespace KenseiECS {
                 _index = i;
                 _current = entity;
 #if KENSEI_DEBUG
-                _filter._debugCursors[_debugDepth] = i;
+                if (_debugEpoch == _filter._debugGuardEpoch) {
+                    _filter._debugCursors[_debugDepth] = i;
+                }
 #endif
                 return true;
             }
@@ -533,7 +621,10 @@ namespace KenseiECS {
 #if KENSEI_DEBUG
             /// <summary> Ends the iteration for the removal-during-iteration checks. Called by <c>foreach</c>. </summary>
             public void Dispose() {
-                _filter._debugIterators--;
+                // An enumerator whose guard the world released (never disposed in time) owns no cursor.
+                if (_debugEpoch == _filter._debugGuardEpoch) {
+                    _filter._debugIterators--;
+                }
             }
 #endif
         }
@@ -542,18 +633,137 @@ namespace KenseiECS {
         // Private
         // =================================================================
 
+        // Tells the listeners that the entity entered (OnEntityAdded) or left (OnEntityRemoved).
+        // A listener may undo the change it is told about: OnEntityAdded removes a component (or
+        // destroys the entity), OnEntityRemoved adds one back. That change, and every change of the
+        // entity's membership made from a callback further in, is nested in this notification. Every
+        // listener has to hear an entity enter and leave alternately, and the last thing it hears has
+        // to match the filter. So a nested notification of the same entity goes only to the listeners
+        // that have heard of the one it is nested in (the positions up to its Told), in the same
+        // order, and the outer one goes on only while the entity is still where it said: if the
+        // nested change undid it, the listeners after the current one have heard of neither, which
+        // matches the filter. A notification of another entity goes to every listener.
+        // Entities are told by slot, as the listeners get them and as the filter holds them: a new
+        // entity that a listener creates in the slot of the one it destroyed is the same one here.
+        // A listener hears the changes that happen after it subscribed: one subscribed after an outer
+        // change is told of a nested one (Join), one that unsubscribed is told of nothing more.
+        // A listener may also throw. The structural change that caused the call is then finished from
+        // the state of the entity before the exception goes on (World.SettleAfterListenerThrew): the
+        // handler is here, in the one place that calls the listeners, and not in the world's Add and
+        // Remove paths.
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void NotifyAdded(IFilterListener[] listeners, int entityIndex) {
-            for (int i = 0; i < listeners.Length; i++) {
-                listeners[i].OnEntityAdded(this, entityIndex);
+        private void Notify(IFilterListener[] listeners, int entityIndex, bool entered) {
+            int depth = _notifyDepth;
+            if (listeners.Length == 1 && !NotifyOpen(entityIndex)) {
+                // One listener and no notification of the entity in progress: a nested notification
+                // would be limited to that listener, which is every listener, and there is no listener
+                // after it to stop for, so none is kept. A listener subscribed in the meantime hears a
+                // nested change like any listener that subscribes after an entity entered: from then on.
+                try {
+                    if (entered) {
+                        listeners[0].OnEntityAdded(this, entityIndex);
+                    } else {
+                        listeners[0].OnEntityRemoved(this, entityIndex);
+                    }
+                } catch {
+                    _world.SettleAfterListenerThrew(entityIndex);
+                    throw;
+                }
+                return;
             }
+            var frames = _notify;
+            int last = listeners.Length - 1;
+            IFilterListener[] told = null;
+            for (int f = depth - 1; f >= 0; f--) {
+                ref var outer = ref frames[f];
+                if (outer.Entity == entityIndex) {
+                    var heard = outer.Listeners ?? outer.Base;
+                    if (heard == null) {
+                        // Nothing changed since the outer change: the prefix of the current array.
+                        last = outer.Told;
+                    } else {
+                        listeners = told = Join(heard, outer.Told, listeners, outer.Base ?? listeners);
+                        last = told.Length - 1;
+                    }
+                    break;
+                }
+            }
+            if (depth == frames.Length) {
+                frames = GrowNotify();
+            }
+            ref var frame = ref frames[depth];
+            frame.Entity = entityIndex;
+            frame.Listeners = told;
+            _notifyDepth = depth + 1;
+
+            try {
+                for (int i = 0; i <= last; i++) {
+                    // No user code ran between the change and the first listener.
+                    if (i != 0 && Contains(entityIndex) != entered) {
+                        break;
+                    }
+                    var listener = listeners[i];
+                    _notify[depth].Told = i;
+                    if (entered) {
+                        listener.OnEntityAdded(this, entityIndex);
+                    } else {
+                        listener.OnEntityRemoved(this, entityIndex);
+                    }
+                }
+            } catch {
+                EndNotify(depth);
+                _world.SettleAfterListenerThrew(entityIndex);
+                throw;
+            }
+            EndNotify(depth);
+        }
+
+        // The listeners of a notification nested in one whose listeners changed since it began: of
+        // `heard` (positions up to `told`) the ones still subscribed, in that order, then the current
+        // ones that are not in `before` (the array when the outer change happened): they subscribed
+        // after the outer change, while the entity was as it left it, so this change is news to them.
+        // A listener subscribed after this change is not told of it (it subscribes only after this
+        // call). Allocates; only after a listener subscribed or unsubscribed during a notification.
+        private static IFilterListener[] Join(IFilterListener[] heard, int told, IFilterListener[] current, IFilterListener[] before) {
+            var joined = new IFilterListener[told + 1 + current.Length];
+            int count = 0;
+            for (int i = 0; i <= told; i++) {
+                if (Array.IndexOf(current, heard[i]) >= 0) {
+                    joined[count++] = heard[i];
+                }
+            }
+            for (int i = 0; i < current.Length; i++) {
+                if (Array.IndexOf(before, current[i]) < 0 && Array.IndexOf(heard, current[i], 0, told + 1) < 0) {
+                    joined[count++] = current[i];
+                }
+            }
+            Array.Resize(ref joined, count);
+            return joined;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool NotifyOpen(int entityIndex) {
+            var frames = _notify;
+            for (int f = _notifyDepth - 1; f >= 0; f--) {
+                if (frames[f].Entity == entityIndex) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Also drops the notifications above it that an exception left open.
+        private void EndNotify(int depth) {
+            ref var frame = ref _notify[depth];
+            frame.Base = null;
+            frame.Listeners = null;
+            _notifyDepth = depth;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void NotifyRemoved(IFilterListener[] listeners, int entityIndex) {
-            for (int i = 0; i < listeners.Length; i++) {
-                listeners[i].OnEntityRemoved(this, entityIndex);
-            }
+        private NotifyFrame[] GrowNotify() {
+            Array.Resize(ref _notify, _notify == null ? 4 : _notify.Length * 2);
+            return _notify;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -567,18 +777,35 @@ namespace KenseiECS {
         }
 
 #if KENSEI_DEBUG
+        // The swap-remove of dense slot denseIdx moves an entity a running loop has visited (a slot
+        // at or above its cursor) into a slot the loop has not reached.
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void CheckRemovalDuringIteration(int entityIndex, int denseIdx, int lastIdx) {
+        private bool RemovalVisitsTwice(int denseIdx, int lastIdx) {
             for (int d = 0; d < _debugIterators; d++) {
                 int cursor = _debugCursors[d];
                 if (denseIdx < cursor && lastIdx >= cursor) {
-                    throw new InvalidOperationException(
-                        $"Entity {entityIndex} left a filter that is being iterated before the loop reached it, " +
-                        $"and the swap-remove would move an already visited entity ({_denseEntities[lastIdx]}) into its place — " +
-                        "that entity would be visited twice. Destroy or modify only the current entity inside foreach; " +
-                        "defer other structural changes with a CommandBuffer");
+                    return true;
                 }
             }
+            return false;
+        }
+
+        // The report of a removal that breaks a running loop. It is thrown after the entity left
+        // this filter, as it does in release, and after the structural change the removal is part of
+        // was finished the way it is when a listener throws in the middle of it
+        // (World.SettleAfterListenerThrew: the other filters of the entity, the auto-destroy of an
+        // entity left without components), so the exception leaves a world whose filters agree with
+        // its pools. Thrown before the removal, as up to 2.4.0, it left the entity in this filter
+        // without the component, and the filters after this one not updated. The listeners of this
+        // filter are not told of the removal: the exception ends the notifications of the change.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void ReportRemovalDuringIteration(int entityIndex, int movedEntity) {
+            _world.SettleAfterListenerThrew(entityIndex);
+            throw new InvalidOperationException(
+                $"Entity {entityIndex} left a filter that is being iterated before the loop reached it, " +
+                $"and the swap-remove moved an already visited entity ({movedEntity}) into its place — " +
+                "that entity would be visited twice if the loop went on. Destroy or modify only the current entity inside foreach; " +
+                "defer other structural changes with a CommandBuffer");
         }
 #endif
 

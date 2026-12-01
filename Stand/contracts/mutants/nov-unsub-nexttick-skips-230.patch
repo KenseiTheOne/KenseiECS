@@ -1,7 +1,8 @@
 Mutant: nov-unsub-nexttick-skips-230
 Kind: bug
 Since: 2.3.0
-Version-note: the 2.3.0 API (Filter.ReservedCount from the types, World.UnsubscribeLater); older trees have nothing to break
+Until: 2.4.0
+Version-note: the 2.3.0 API (Filter.ReservedCount from the types, World.UnsubscribeLater), up to 2.4.0 (2.5.0 rewrote these lines, nov-unsub-nexttick-skips-250 is the same mutant there); older trees have nothing to break
 Class: same class, new place (2.3.0: World.UnsubscribeLater)
 Configs: rel, dbg
 Expect: defect unsub-later:outside-run-next-tick repro-verified

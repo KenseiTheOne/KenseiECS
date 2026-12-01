@@ -1,0 +1,16 @@
+Mutant: hook-left-to-base-250
+Kind: bug
+Since: 2.5.0
+Version-note: the code that follows a generated base's own Init exists from 2.5.0
+Expect: R-HOOK-ONCE
+Why: Rollback of a 2.5.0 fix (NF8): an override of a base OnInit hook is left to the chained base Init whenever the hook is declared in or below that base, also over a generated base whose own Init calls no base (its base is not a system, or has an abstract Init), so the override never runs, as up to 2.4.0 (guide: 'Override the hook, and it runs once'; 2.5.0: 'A generated base in between counts by what its own generated Init does').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -700,5 +700,5 @@
+                 } else if (own != null) {
+-                    if (own.IsOverride && plan.CallsBase && ChainedInitCallsHook(own, plan.ChainTarget)) {
++                    if (own.IsOverride && plan.CallsBase && HookDeclaredInOrBelow(own, plan.ChainTarget)) {
+                         // The chained base Init sees the hook, so it is the one that calls it.
+                         plan.OnInit = OnInitMode.None;

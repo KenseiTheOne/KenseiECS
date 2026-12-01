@@ -13,6 +13,9 @@ namespace KenseiECS.Editor {
     ///
     /// Open via menu: KenseiECS → Profiler
     /// Enable profiling: EcsProfiler.Enable(world);
+    /// Entity debug names come from the world being recorded (the one passed to EcsProfiler.Enable);
+    /// the "Names" dropdown in the toolbar shows it and can switch to another world until recording
+    /// starts for a different one.
     /// </summary>
     public class EcsProfilerWindow : EditorWindow {
         private const int EventsPerPage = 200;
@@ -40,7 +43,37 @@ namespace KenseiECS.Editor {
         private bool _snapshotStale;
         private double _lastSnapshotTime;
         private double _lastRepaintTime;
-        private double _lastAutoBindTime;
+
+        // The world whose debug names label the entities, and the world the profiler was last seen
+        // recording. Both weak: the window does not keep a world alive. The names follow the
+        // recorded world: the events come from it alone, so the names of another world would be
+        // missing or, where an index and a generation coincide, those of an unrelated entity.
+        private WeakReference<World> _namesWorld;
+        private WeakReference<World> _recordedWorld;
+
+        // What the toolbar style and the control margins take from a row.
+        private const float ToolbarPadding = 12f;
+        private const float EventsLabelWidth = 86f;
+        private const float MinSearchWidth = 100f;
+        private const float MaxSearchWidth = 200f;
+        private const float ClearWidth = 50f;
+
+        private static readonly GUIContent NamesLabel = new GUIContent("Names",
+            "World whose debug names label the entities: the one being recorded (EcsProfiler.Enable). A world picked here is used until recording starts for another world");
+        private static readonly GUIContent[] FilterLabels = {
+            new GUIContent("All"),
+            new GUIContent("Created", "Show only entity creation events"),
+            new GUIContent("Destroyed", "Show only entity destruction events"),
+            new GUIContent("+Comp", "Show only component added events"),
+            new GUIContent("-Comp", "Show only component removed events"),
+            new GUIContent("Grow", "Show only storage that grew during play: past its reserve, or not reserved")
+        };
+        private static readonly ProfileEventType?[] FilterTypes = {
+            null, ProfileEventType.Created, ProfileEventType.Destroyed, ProfileEventType.ComponentAdded,
+            ProfileEventType.ComponentRemoved, ProfileEventType.StorageGrown
+        };
+        private static readonly float[] FilterWidths = new float[6];
+        private static readonly GUIContent EventsContent = new GUIContent();
 
         // Generation of the entity each event belongs to, parallel to _events (see ResolveGenerations).
         private int[] _eventGenerations = Array.Empty<int>();
@@ -104,6 +137,8 @@ namespace KenseiECS.Editor {
                 return;
             }
 
+            _namesWorld = null;
+            _recordedWorld = null;
             _events = null;
             _selectedEvent = -1;
             _currentPage = 0;
@@ -122,18 +157,10 @@ namespace KenseiECS.Editor {
                 Repaint();
             }
 
+            FollowRecordedWorld();
+
             if (!EditorApplication.isPlaying) {
                 return;
-            }
-
-            // Debug names come from the inspector's world; bind it from here too so
-            // they show up when only the profiler window is open.
-            if (!WorldInspectorWindow.IsWorldValid(WorldInspectorWindow.TargetWorld)) {
-                WorldInspectorWindow.TargetWorld = null;
-                if (now - _lastAutoBindTime > 1.0) {
-                    _lastAutoBindTime = now;
-                    WorldInspectorWindow.TryAutoBindWorld();
-                }
             }
 
             if (now - _lastRepaintTime > 0.1) {
@@ -142,11 +169,33 @@ namespace KenseiECS.Editor {
             }
         }
 
+        // The names follow the recording: when the profiler records a world it was not recording
+        // when last looked at, that world names the entities, whatever was picked before. While
+        // recording is stopped the last recorded world keeps naming them (its events are still shown).
+        private void FollowRecordedWorld() {
+            var recorded = EcsProfiler.RecordedWorld;
+            if (recorded == null) {
+                return;
+            }
+            if (_recordedWorld == null || !_recordedWorld.TryGetTarget(out var last) || last != recorded) {
+                _recordedWorld = new WeakReference<World>(recorded);
+                _namesWorld = _recordedWorld;
+            }
+        }
+
+        // Null when there is none, or when it was destroyed or collected.
+        private World NamesWorld() {
+            return _namesWorld != null && _namesWorld.TryGetTarget(out var world) && EcsWorldPicker.IsLive(world) ? world : null;
+        }
+
         private void OnGUI() {
             // Past the first frame the snapshot is retaken only in ThrottledRepaint, outside
             // OnGUI, so Layout and Repaint of one frame see the same events.
             if (_events == null) {
                 RefreshSnapshot();
+            }
+            if (Event.current.type == EventType.Layout) {
+                FollowRecordedWorld();
             }
 
             if (!EcsProfiler.IsEnabled) {
@@ -189,28 +238,63 @@ namespace KenseiECS.Editor {
         // Toolbar
         // =================================================================
 
+        // Three groups: the event count with the type filters, the world that names the entities,
+        // and the search field with Clear. They share one row while the window has room for it; a
+        // narrower window moves the names and the search to a second row, and a still narrower one
+        // gives each group a row of its own. Nothing is cut or left outside the window.
         private void DrawToolbar() {
+            float width = position.width;
+            float available = width - ToolbarPadding;
+            EventsContent.text = $"Events: {_events.Count}";
+            float eventsWidth = Mathf.Max(EventsLabelWidth, Mathf.Ceil(EditorStyles.label.CalcSize(EventsContent).x) + 6f);
+            float filtersWidth = eventsWidth + ToolbarPadding;
+            for (int i = 0; i < FilterLabels.Length; i++) {
+                FilterWidths[i] = Mathf.Ceil(EditorStyles.toolbarButton.CalcSize(FilterLabels[i]).x) + 6f;
+                filtersWidth += FilterWidths[i];
+            }
+            bool hasWorlds = EcsWorldPicker.HasWorlds();
+            float namesLabelWidth = Mathf.Ceil(EditorStyles.miniLabel.CalcSize(NamesLabel).x) + 6f;
+            float namesWidth = hasWorlds ? namesLabelWidth + EcsWorldPicker.WorldPopupWidth(available - namesLabelWidth) + ToolbarPadding : 0f;
+            float searchWidth = MinSearchWidth + ClearWidth + ToolbarPadding;
+            bool oneRow = filtersWidth + namesWidth + searchWidth <= width;
+            bool twoRows = !oneRow && namesWidth + searchWidth <= width;
+
             EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
-
-            EditorGUILayout.LabelField($"Events: {_events.Count}", GUILayout.Width(100));
-
-            DrawFilterButton(new GUIContent("All"), null);
-            DrawFilterButton(new GUIContent("Created", "Show only entity creation events"), ProfileEventType.Created);
-            DrawFilterButton(new GUIContent("Destroyed", "Show only entity destruction events"), ProfileEventType.Destroyed);
-            DrawFilterButton(new GUIContent("+Comp", "Show only component added events"), ProfileEventType.ComponentAdded);
-            DrawFilterButton(new GUIContent("-Comp", "Show only component removed events"), ProfileEventType.ComponentRemoved);
-            DrawFilterButton(new GUIContent("Grow", "Show only storage that grew during play: past its reserve, or not reserved"), ProfileEventType.StorageGrown);
-
+            GUILayout.Label(EventsContent, EditorStyles.label, GUILayout.Width(eventsWidth));
+            for (int i = 0; i < FilterLabels.Length; i++) {
+                DrawFilterButton(FilterLabels[i], FilterTypes[i], FilterWidths[i]);
+            }
             GUILayout.FlexibleSpace();
+            if (!oneRow) {
+                EditorGUILayout.EndHorizontal();
+                EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
+            }
 
+            if (hasWorlds) {
+                GUILayout.Label(NamesLabel, EditorStyles.miniLabel, GUILayout.Width(namesLabelWidth));
+                var names = NamesWorld();
+                var picked = EcsWorldPicker.WorldPopup(names, available - namesLabelWidth);
+                if (picked != names) {
+                    _namesWorld = new WeakReference<World>(picked);
+                }
+                GUILayout.FlexibleSpace();
+                if (!oneRow && !twoRows) {
+                    EditorGUILayout.EndHorizontal();
+                    EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
+                }
+            }
+
+            // On a row it shares, the search field keeps to its usual width; alone, it takes the row.
+            bool searchAlone = !oneRow && !twoRows;
             string newSearch = EditorGUILayout.TextField(
-                _searchFilter, EditorStyles.toolbarSearchField, GUILayout.Width(120));
+                _searchFilter, EditorStyles.toolbarSearchField,
+                GUILayout.MinWidth(MinSearchWidth), searchAlone ? GUILayout.ExpandWidth(true) : GUILayout.MaxWidth(MaxSearchWidth));
             if (newSearch != _searchFilter) {
                 _searchFilter = newSearch;
                 _currentPage = 0;
             }
 
-            if (GUILayout.Button("Clear", EditorStyles.toolbarButton, GUILayout.Width(50))) {
+            if (GUILayout.Button("Clear", EditorStyles.toolbarButton, GUILayout.Width(ClearWidth))) {
                 _searchFilter = "";
                 EcsProfiler.Clear();
                 _snapshotStale = true;
@@ -222,13 +306,13 @@ namespace KenseiECS.Editor {
             EditorGUILayout.EndHorizontal();
         }
 
-        private void DrawFilterButton(GUIContent content, ProfileEventType? type) {
+        private void DrawFilterButton(GUIContent content, ProfileEventType? type, float width) {
             var oldColor = GUI.backgroundColor;
             if (_typeFilter == type) {
                 GUI.backgroundColor = Color.cyan;
             }
 
-            if (GUILayout.Button(content, EditorStyles.toolbarButton, GUILayout.Width(65))) {
+            if (GUILayout.Button(content, EditorStyles.toolbarButton, GUILayout.Width(width))) {
                 _typeFilter = type;
                 _currentPage = 0;
             }
@@ -283,14 +367,28 @@ namespace KenseiECS.Editor {
         // Event list with pagination
         // =================================================================
 
+        private const float TickWidth = 50f;
+        private const float TimeWidth = 70f;
+        private const float TypeWidth = 122f;
+        private const float EntityWidth = 160f;
+        private const float MinEntityWidth = 84f;
+        private const float MinComponentWidth = 50f;
+        // The window width at which the Entity column is at its narrowest: the fixed columns, the
+        // narrowest Component column, the margins between them and the scrollbar.
+        private const float NarrowListWidth = TickWidth + TimeWidth + TypeWidth + MinComponentWidth + 54f;
+        private float _entityWidth = EntityWidth;
+        private static readonly GUIContent CellContent = new GUIContent();
+
         private void DrawEventList() {
             // Headers
             EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
-            EditorGUILayout.LabelField("Tick", GUILayout.Width(50));
-            EditorGUILayout.LabelField("Time (ms)", GUILayout.Width(80));
-            EditorGUILayout.LabelField("Type", GUILayout.Width(110));
-            EditorGUILayout.LabelField("Entity", GUILayout.Width(160));
-            EditorGUILayout.LabelField("Component", GUILayout.MinWidth(100));
+            // The Entity and Component columns give way in a narrow window; the others keep their width.
+            _entityWidth = Mathf.Clamp(position.width - NarrowListWidth, MinEntityWidth, EntityWidth);
+            EditorGUILayout.LabelField("Tick", GUILayout.Width(TickWidth));
+            EditorGUILayout.LabelField("Time (ms)", GUILayout.Width(TimeWidth));
+            EditorGUILayout.LabelField("Type", GUILayout.Width(TypeWidth));
+            EditorGUILayout.LabelField("Entity", GUILayout.Width(_entityWidth));
+            EditorGUILayout.LabelField("Component", GUILayout.MinWidth(MinComponentWidth));
             EditorGUILayout.EndHorizontal();
 
             string filterLower = string.IsNullOrEmpty(_searchFilter)
@@ -367,18 +465,25 @@ namespace KenseiECS.Editor {
 
             EditorGUILayout.BeginHorizontal(EditorStyles.helpBox);
 
-            EditorGUILayout.LabelField(evt.Tick.ToString(), GUILayout.Width(50));
-            EditorGUILayout.LabelField($"{evt.TimestampMs:F1}", GUILayout.Width(80));
-            EditorGUILayout.LabelField(evt.Type.ToString(), GUILayout.Width(110));
+            EditorGUILayout.LabelField(evt.Tick.ToString(), GUILayout.Width(TickWidth));
+            EditorGUILayout.LabelField($"{evt.TimestampMs:F1}", GUILayout.Width(TimeWidth));
+            EditorGUILayout.LabelField(evt.Type.ToString(), GUILayout.Width(TypeWidth));
 
-            // Clickable entity link; storage events belong to no entity.
+            // Clickable entity link; storage events belong to no entity. A label longer than its
+            // column is cut: the tooltip has all of it.
             if (evt.EntityIndex < 0) {
-                EditorGUILayout.LabelField("-", GUILayout.Width(160));
-            } else if (GUILayout.Button(EntityLabel(evt.EntityIndex, _eventGenerations[index]), EntityLinkStyle, GUILayout.Width(160))) {
-                NavigateTo(evt.EntityIndex);
+                EditorGUILayout.LabelField("-", GUILayout.Width(_entityWidth));
+            } else {
+                CellContent.text = EntityLabel(evt.EntityIndex, _eventGenerations[index]);
+                CellContent.tooltip = CellContent.text;
+                if (GUILayout.Button(CellContent, EntityLinkStyle, GUILayout.Width(_entityWidth))) {
+                    NavigateTo(evt.EntityIndex);
+                }
             }
 
-            EditorGUILayout.LabelField(evt.ComponentType ?? "-", GUILayout.MinWidth(100));
+            CellContent.text = evt.ComponentType ?? "-";
+            CellContent.tooltip = evt.ComponentType;
+            EditorGUILayout.LabelField(CellContent, GUILayout.MinWidth(MinComponentWidth));
 
             EditorGUILayout.EndHorizontal();
             GUI.backgroundColor = bgColor;
@@ -396,6 +501,7 @@ namespace KenseiECS.Editor {
         private void RefreshSnapshot() {
             var previous = _events;
             _events = EcsProfiler.GetEvents();
+            FollowRecordedWorld();
             _snapshotWhileEnabled = EcsProfiler.IsEnabled;
             _lastSnapshotTime = EditorApplication.timeSinceStartup;
             _snapshotStale = false;
@@ -526,7 +632,7 @@ namespace KenseiECS.Editor {
         }
 
         // =================================================================
-        // Entity labels — debug names come from the world the inspector is bound to
+        // Entity labels — debug names come from the recorded world (see FollowRecordedWorld)
         // =================================================================
 
         // Generation arguments other than a real generation (which starts at 1): the event does not
@@ -538,15 +644,15 @@ namespace KenseiECS.Editor {
 
         // The generation is shown only when known. The debug name is that of the entity in the slot
         // now, so it is shown only when that is the event's entity: a reused slot holds another one.
-        private static string EntityLabel(int entityIndex, int generation) {
+        private string EntityLabel(int entityIndex, int generation) {
             string label = generation > 0 ? $"E({entityIndex}v{generation})" : $"E({entityIndex})";
             string entityName = DebugName(entityIndex, generation);
             return entityName == null ? label : $"{label} \"{entityName}\"";
         }
 
-        private static string DebugName(int entityIndex, int generation) {
-            var world = WorldInspectorWindow.TargetWorld;
-            if (generation == EarlierEntity || !WorldInspectorWindow.IsWorldValid(world)
+        private string DebugName(int entityIndex, int generation) {
+            var world = NamesWorld();
+            if (generation == EarlierEntity || world == null
                 || !world.TryGetEntity(entityIndex, out var entity)) {
                 return null;
             }

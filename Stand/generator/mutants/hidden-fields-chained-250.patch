@@ -1,0 +1,17 @@
+Mutant: hidden-fields-chained-250
+Kind: bug
+Since: 2.5.0
+Version-note: the check for injected fields above a hidden Init exists from 2.5.0
+Expect: R-MISSING-KECS, R-FALSE-KECS
+Why: Rollback of a 2.5.0 fix (NF11): a class that lists IInitSystem is chained over a hand-written override of an Init that hides the Init of a generated base, without a word; the injected fields of that base stay null, and a base.Init in its OnInit is KECS012, as up to 2.4.0 (guide 2.5.0: 'is this layout as well, not a chained one: without the base.Init call it is KECS006').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -349,6 +349,5 @@
+                     }
+-                    string problem = OverrideProblem(current, init, ListsInitSystem(symbol), overridden != null)
+-                        ?? HiddenFieldsProblem(current, init, ListsInitSystem(symbol), overridden != null);
++                    string problem = OverrideProblem(current, init, ListsInitSystem(symbol), overridden != null);
+                     if (problem == null) {
+                         Chain(plan, current, callsBase: !init.IsAbstract);

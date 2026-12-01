@@ -66,6 +66,11 @@ namespace KenseiStand.FuzzCore {
         // The contract changes of 2.2.2 (CHANGELOG [Unreleased] of the 2.2.2 candidate, Fixed and Changed).
         public static bool V222 => Since("2.2.2");
 
+        // The contract change of 2.5.0 (CHANGELOG [Unreleased] on top of [2.4.0], Fixed): a change
+        // nested in the notification of another change of the same entity goes only to the listeners that heard of that
+        // one, and a notification ends once its change is undone.
+        public static bool V250 => Since("2.5.0");
+
         public static readonly Dictionary<string, Claim> Claims = new(StringComparer.Ordinal);
 
         private static void C(string id, string since, string source, string text) =>
@@ -159,6 +164,13 @@ namespace KenseiStand.FuzzCore {
               "World event listeners do not see what listeners do during Warmup: events are suppressed for the whole call.");
             C("eventbuffer-copy-store", "2.2.2", "EventBuffer XML doc, CommandBuffer.Set XML doc",
               "A pooled list is held by one entity at most: a stored value whose list went back to the pool, was rented again or belongs to another entity is stored with an empty list of its own, or, when it replaces the entity's buffer, leaves that buffer as it is.");
+
+            C("typed-subscribed-later", "2.5.0", "guides/component-listeners.md, IComponentListener XML doc, CHANGELOG (Fixed, after 2.4.0)",
+              "A typed listener hears the changes that happen after it subscribed: one that a filter or world listener subscribes during an Add of its pool gets no OnAdded for that Add, whether or not the pool already had typed listeners (2.2.2 to 2.4.0: it got it when the pool had one when the Add started; up to 2.2.1 also when the pool tracked changes or belonged to an owning group). One they unsubscribe gets no OnAdded.");
+
+            // ---- after 2.4.0 (CHANGELOG [Unreleased], the XML docs of IFilterListener and IWorldEventListener).
+            C("dispatch-ends-on-undo", "2.5.0", "IFilterListener / IWorldEventListener XML docs, CHANGELOG (Fixed, after 2.4.0)",
+              "Every listener hears the changes of an entity (and component type) alternately, in order, and last what the world holds: a change nested in the notification of another change of the same entity and key (a listener that undoes it, directly or from a callback further in) goes only to the listeners that heard of that one, and the notification of a change ends once the change no longer holds, so the listeners after the one that undid it hear of neither. With world listeners, an Add, a Remove, CreateEntity and CopyEntity are notifications from the start: a filter listener (or a listener of the new entity's component) that undoes them tells no world listener.");
         }
 
         public static void SetVersion(string version, bool unreleased, string lastRelease = null) {

@@ -42,4 +42,10 @@ Only one view per GameObject is allowed (`[DisallowMultipleComponent]`).
 
 ## Inspector
 
-With [Debug Mode](./debug-tools.md#debug-mode) on, the `EcsEntityView` inspector shows the bound entity's components with editable fields, nested structs and lists. `Entity` fields are clickable: they navigate to that entity, with **Back** / **Forward** history and a **Home** button that returns to the view's own entity. Dead entities are shown greyed out as `[Not Alive]`. Without a bound world the inspector shows "No World bound."
+Without Debug Mode the inspector is Unity's default one: the **Destroy Entity With Game Object** checkbox, the **Entity Name** field and the serialized fields of a subclass.
+
+With [Debug Mode](./debug-tools.md#debug-mode) on, the inspector of an `EcsEntityView` (or of a subclass of it) shows the same fields first and, below them, the bound entity's components with editable fields, nested structs and lists. `Entity` fields are clickable: they navigate to that entity, with **Back** / **Forward** history and a **Home** button that returns to the view's own entity. Dead entities are shown greyed out as `[Not Alive]`. Without a bound world the entity part shows "No World bound." With several views selected only the serialized fields are shown.
+
+::: info Changed in 2.5.0
+Up to 2.4.0 the Debug Mode inspector replaced the default one instead of adding to it: with Debug Mode on, **Destroy Entity With Game Object** and **Entity Name** were not shown and could be edited only after turning Debug Mode off. It also applied to `EcsEntityView` itself only, so a subclass kept its fields but had no entity view.
+:::

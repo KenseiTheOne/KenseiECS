@@ -8,7 +8,7 @@
 
 ## Destroy
 
-`world.Destroy()` clears the world and nulls its internal references, owning groups included, so the GC can collect them even while something still holds the `World` object. Do not use the world afterwards; `world.IsDestroyed` reports this state. A second `Destroy` is a no-op; `Clear`, `ReserveEntities`, every `Reserve` (of the world, a pool or a filter) and creating a filter throw `ObjectDisposedException`, and so do `CreateEntity` and `Pool<T>` under `KENSEI_DEBUG` (in release they fail with `NullReferenceException`). Even after such a failed `CreateEntity`, `IsAlive` returns `false` and `DestroyEntity` does nothing for any handle, as on any destroyed world.
+`world.Destroy()` clears the world and nulls its internal references, owning groups included, so the GC can collect them even while something still holds the `World` object. Do not use the world afterwards; `world.IsDestroyed` reports this state. A second `Destroy` is a no-op; `Clear`, `ReserveEntities`, every `Reserve` (of the world, a pool or a filter) and creating a filter throw `ObjectDisposedException`, and so do `CreateEntity` and `Pool<T>` under `KENSEI_DEBUG`. In release these two are not checked (they are hot paths): on Mono and .NET they fail with `NullReferenceException`; on IL2CPP, where `World` is compiled without null checks, they read through a null reference and the player crashes with an access violation that no `catch` sees. Code that can outlive its world asks `world.IsDestroyed` first. Even after such a failed `CreateEntity` (where it throws), `IsAlive` returns `false` and `DestroyEntity` does nothing for any handle, as on any destroyed world.
 
 ## Warmup
 

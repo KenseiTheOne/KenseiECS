@@ -1,0 +1,15 @@
+Mutant: backing-field-injected-250
+Kind: bug
+Since: 2.5.0
+Version-note: the 2.5.0 IsInjectable; up to 2.4.0 the backing field was not excluded at all (the bug 2.5.0 fixed)
+Expect: R-GEN-ERROR
+Why: Rollback of a 2.5.0 fix: the backing field of an auto-property marked [field: Pool] counts as an injected field again, the generated Init assigns this.<Name>k__BackingField and does not compile (CHANGELOG 2.5.0: '[field: Pool] on an auto-property next to an injected field produced generated code that did not compile').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -1283,3 +1283,3 @@
+         private static bool IsInjectable(IFieldSymbol field) {
+-            return !field.IsStatic && !field.IsImplicitlyDeclared && field.AssociatedSymbol == null;
++            return !field.IsStatic;
+         }

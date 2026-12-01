@@ -1,0 +1,20 @@
+Mutant: oneframe-cleanup-not-finally-250
+Kind: bug
+Since: 2.5.0
+Version-note: the SystemsRunner.RunSystems of 2.5.0 (the OneFrame cleanup moved into the protected region); oneframe-cleanup-not-finally-231 is the same mutant for 2.3.1 and 2.4.0, oneframe-cleanup-not-finally-230 for 2.3.0, oneframe-cleanup-not-finally for 2.2.2 and older
+Class: oneframe
+Configs: rel, dbg
+Expect: RUNNER-ONEFRAME-NOT-REMOVED-END
+Why: OneFrame components are not removed when a system throws in Run
+
+diff --git a/KenseiECS/Systems/SystemsRunner.cs b/KenseiECS/Systems/SystemsRunner.cs
+--- a/KenseiECS/Systems/SystemsRunner.cs
++++ b/KenseiECS/Systems/SystemsRunner.cs
+@@ -942,7 +942,6 @@
+                 // exception is the one Run reports. Or the cleanup of one type threw (a listener of
+                 // its components, AutoReset): the types after it are still cleaned before that
+                 // exception leaves.
+-                CleanOneFramesAfterFailure(world, cleanup + 1);
+                 throw;
+             }
+         }

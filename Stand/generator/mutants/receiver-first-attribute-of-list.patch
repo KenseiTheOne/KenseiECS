@@ -1,5 +1,7 @@
 Mutant: receiver-first-attribute-of-list
 Kind: bug
+Until: 2.4.0
+Version-note: 2.5.0 rewrote the syntax receiver (aliases, [field: ...] properties); receiver-first-attribute-of-list-250 is the same mutant there
 Expect: R-GEN-MISSING, R-FIELDS-NULL
 Why: The syntax receiver looks at the first attribute of each attribute list only: a field marked [System.NonSerialized, Pool] (a foreign attribute first in the same list) is not seen, its class gets no Init. Only the stand programs with attribute lists and foreign attributes show it.
 

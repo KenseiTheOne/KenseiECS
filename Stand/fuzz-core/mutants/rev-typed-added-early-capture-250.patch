@@ -1,0 +1,13 @@
+--- a/Core/ComponentPool.cs
++++ b/Core/ComponentPool.cs
+@@ -487,10 +487,6 @@
+                 // may have unsubscribed typed listeners, the last one included, and those are told of
+                 // nothing more; the ones it subscribed are not told of this Add (see above). From
+                 // here on the dispatch goes over the listeners it starts with.
+-                var current = _listeners;
+-                if (!ReferenceEquals(current, listeners)) {
+-                    listeners = current == null ? null : StillSubscribed(listeners, current);
+-                }
+                 if (listeners != null) {
+                     for (int i = 0; i < listeners.Length; i++) {
+                         denseIdx = _sparse[entityIndex];

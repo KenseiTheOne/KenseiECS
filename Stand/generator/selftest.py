@@ -16,7 +16,7 @@ mutant, with the same programs (--quick, the same seeds), and the reports are co
 
   bug  killed only when a defect or regression signature appears that the base does not have, of a rule
        named by Expect, outside every known issue the base already shows (a new signature inside GN1-GN8 or
-       NF1-NF5 is the hiding problem this test exists for), and the repro of its finding was verified (the
+       NF1-NF12 is the hiding problem this test exists for), and the repro of its finding was verified (the
        clean form compiled again and gave the same output). Otherwise: ABSORBED (every new signature went
        into a known issue of the base, or only known signatures gained programs), KILLED-OTHER-RULE (new
        signatures, none of an Expect rule), KILLED-NO-REPRO (the repro of no candidate was verified),

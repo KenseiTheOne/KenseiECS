@@ -42,7 +42,7 @@ Custom cleanup when a component is removed:
 
 Components without `IAutoReset` are reset to `default(T)` automatically. `AutoReset` is called for the removed component only; the component moved into its slot by swap-remove is untouched. `Warmup` and `Clear` also call it, so it must handle `default(T)`.
 
-The bridge is a cached delegate, AOT/IL2CPP-safe: one boxing allocation per pool at construction, zero allocations per `Remove`. Explicit interface implementations are supported.
+The bridge is an ordinary interface call on one boxed `default(T)` the pool keeps, AOT/IL2CPP-safe: one boxing allocation per pool at construction, zero allocations per `Remove` (the component is passed by `ref`). Explicit interface implementations are supported. No reflection is involved, so Unity's managed code stripping, .NET trimming and NativeAOT keep your implementations at every level (up to 2.4.0 the pool found them through reflection, and Medium and High removed them: see [installation](../guide/installation.md#unity)).
 
 ## IAutoCopy
 

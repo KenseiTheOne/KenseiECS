@@ -8,7 +8,7 @@ namespace Docs.Snippets.Reference.Faq {
     public struct Position : IComponent { public float X, Y; }
     public struct Velocity : IComponent { public float X, Y; }
     public struct Health : IComponent { public float Value; }
-    public struct DamageEvent : IComponent { public float Value; }
+    public struct Hit { public float Damage; }
     public struct Projectile : IComponent { }
     public struct Expired : IComponent { }
 
@@ -70,8 +70,9 @@ namespace Docs.Snippets.Reference.Faq {
                 foreach (int t in _targets) {
                     if (Hits(e, t)) {
                         _buffer.DestroyEntity(world.GetEntity(e));
-                        // Set, not Add: another projectile may hit the same target this frame
-                        _buffer.Set(world.GetEntity(t), new DamageEvent { Value = 10 });
+                        // An event, not a buffered component: every projectile that hits this
+                        // target in the frame adds its own Hit (Set would keep only the last one)
+                        world.AddEvent(world.GetEntity(t), new Hit { Damage = 10 });
                         break;   // a projectile hits one target and is destroyed once
                     }
                 }

@@ -6,11 +6,15 @@ using UnityEngine;
 
 namespace KenseiECS.Editor {
     /// <summary>
-    /// Custom inspector for EcsEntityView.
-    /// Displays entity components with editable fields, nested structs, lists.
+    /// Custom inspector for EcsEntityView and its subclasses.
+    /// Draws the serialized fields of the view first (Destroy Entity With Game Object, Entity
+    /// Name and whatever a subclass adds), as the default inspector does, then the bound entity:
+    /// its components with editable fields, nested structs, lists.
     /// Entity fields are clickable — navigates to that entity with Back/Forward history.
+    /// With several views selected only the serialized fields are drawn.
     /// </summary>
-    [CustomEditor(typeof(EcsEntityView))]
+    [CustomEditor(typeof(EcsEntityView), true)]
+    [CanEditMultipleObjects]
     public class EcsEntityViewInspector : UnityEditor.Editor {
         private const int MaxHistorySize = 50;
 
@@ -41,6 +45,18 @@ namespace KenseiECS.Editor {
         }
 
         public override void OnInspectorGUI() {
+            // The view's own settings stay editable with Debug Mode on: without this the
+            // inspector showed only the entity, and the serialized fields could be changed
+            // only by turning Debug Mode off.
+            DrawDefaultInspector();
+
+            // The entity section is about one entity.
+            if (serializedObject.isEditingMultipleObjects) {
+                return;
+            }
+
+            EditorGUILayout.Space();
+
             var view = (EcsEntityView)target;
 
             if (view.World == null) {

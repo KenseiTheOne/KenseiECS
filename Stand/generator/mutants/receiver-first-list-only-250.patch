@@ -1,0 +1,16 @@
+Mutant: receiver-first-list-only-250
+Kind: bug
+Since: 2.5.0
+Version-note: the 2.5.0 receiver (Visit, aliases); receiver-first-list-only is the same mutant for 2.4.0 and older
+Expect: R-GEN-MISSING, R-FIELDS-NULL
+Why: The syntax receiver looks at the first attribute list of a field only: a field marked [System.NonSerialized] [Pool] (a foreign attribute list before the injection attribute) is not seen, its class gets no Init.
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -1419,4 +1419,4 @@
+                 }
+-                foreach (var list in lists) {
++                foreach (var list in lists.Take(1)) {
+                     if (onlyFieldTarget && (list.Target == null || list.Target.Identifier.ValueText != "field")) {
+                         continue;

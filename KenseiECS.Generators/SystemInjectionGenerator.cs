@@ -30,8 +30,13 @@ namespace KenseiECS.Generators {
     /// A hand-written override of a generated Init that does not call base.Init is a warning
     /// (KECS013). When the class or a base already has an OnInit(World, SharedData) of its own
     /// (for example the virtual hook of a hand-written base), no partial OnInit is declared over it;
-    /// an override of such a hook is called by the generated Init unless the chained base Init can
-    /// call it.
+    /// an override of such a hook is called by the generated Init unless the chained base Init
+    /// calls it (a generated base is followed to what its own generated Init calls).
+    /// A hand-written override between generated classes is taken for an override of the Init the
+    /// generated base gets, which the compilation the generator sees does not contain yet.
+    /// A type in [Inc]/[Exc]/[Any] that the compiler cannot resolve is written as given and left to
+    /// the compiler. An exception while one class is handled is reported on that class (KECS020);
+    /// the other classes are generated as usual.
     /// </remarks>
     [Generator]
     public sealed class SystemInjectionGenerator : ISourceGenerator {
@@ -107,6 +112,51 @@ namespace KenseiECS.Generators {
             "Class '{0}' overrides Init without calling base.Init(world, shared), so the generated Init of '{1}' never runs: its injected fields stay null and its OnInit is skipped; call base.Init(world, shared) from the override",
             "KenseiECS", DiagnosticSeverity.Warning, true);
 
+        // KECS014-016: a field that carries an injection attribute which the generated Init does
+        // not apply. Warnings: such code compiled before these diagnostics existed.
+        private static readonly DiagnosticDescriptor StaticField = new(
+            "KECS014", "Injected field must not be static",
+            "Field '{0}' is marked [{1}] but is static, so it is not injected and stays null: the generated Init fills the fields of the system instance; remove the static modifier",
+            "KenseiECS", DiagnosticSeverity.Warning, true);
+
+        // {0} Property or Event, {1} its name, {2} the attribute, {3} what owns the backing field, {4} the remedy.
+        private static readonly DiagnosticDescriptor BackingField = new(
+            "KECS015", "Injection attribute on a property or event",
+            "{0} '{1}' has [field: {2}], but the backing field of {3} is not injected and stays null; {4}",
+            "KenseiECS", DiagnosticSeverity.Warning, true);
+
+        private static readonly DiagnosticDescriptor ConflictingAttributes = new(
+            "KECS016", "Field has more than one kind of injection attribute",
+            "Field '{0}' has both [{1}] and [{2}], but a field is injected one way: [{1}] is applied and [{2}] is ignored; remove one of them",
+            "KenseiECS", DiagnosticSeverity.Warning, true);
+
+        // KECS017-019: errors. Up to 2.4.0 the generated code did not compile (KECS017, KECS018) or the filter threw
+        // when Init built it (KECS019).
+        // {0} the subject up to "is" ("Class 'S' has injected fields but is", "Field '_f' lists 'Hit' in [Inc], which is"),
+        // {1} the file-local type.
+        private static readonly DiagnosticDescriptor FileLocalType = new(
+            "KECS017", "File-local type in generated code",
+            "{0} file-local ('file' modifier), and the generated Init is written to another file, which cannot see it; remove the 'file' modifier from '{1}'",
+            "KenseiECS", DiagnosticSeverity.Error, true);
+
+        // {1} why the generated Init cannot be declared, {2} what to rename.
+        private static readonly DiagnosticDescriptor InitNameTaken = new(
+            "KECS018", "Member named Init collides with the generated Init",
+            "Class '{0}' has injected fields, but {1}, so the generated Init(World, SharedData) cannot be declared in it; rename {2}",
+            "KenseiECS", DiagnosticSeverity.Error, true);
+
+        private static readonly DiagnosticDescriptor IncludedAndExcluded = new(
+            "KECS019", "Filter type is also excluded",
+            "Filter field '{0}' lists '{1}' in both [{2}] and [Exc], so the filter throws when Init builds it (FilterBuilder.End rejects a type that is excluded and also required or an alternative); remove '{1}' from one of them",
+            "KenseiECS", DiagnosticSeverity.Error, true);
+
+        // The safety net: an exception while one class is analysed or written must not take the Init of every
+        // other class of the compilation with it (a generator that throws is dropped as a whole, CS8785).
+        private static readonly DiagnosticDescriptor GeneratorFailed = new(
+            "KECS020", "The generator failed on a class",
+            "Class '{0}' gets no generated Init: the KenseiECS generator failed on it with {1} ({2}), the other classes are generated as usual; fix the compiler errors in the class first, and if none are left, report this as a bug of the generator with the declaration of the class",
+            "KenseiECS", DiagnosticSeverity.Error, true);
+
         private static readonly SymbolDisplayFormat Qualified = SymbolDisplayFormat.FullyQualifiedFormat;
 
         // A namespace as written in a declaration: no global::, keywords escaped (Game.@event).
@@ -126,11 +176,22 @@ namespace KenseiECS.Generators {
                 return;
             }
 
+            // Every class is handled on its own: whatever goes wrong in one (an exception is a bug of the
+            // generator, or a Roslyn API that answers differently on broken code) is reported on that class
+            // (KECS020) and the others still get their Init.
             var run = new Run(context);
-            foreach (var classDecl in receiver.Candidates) {
-                var model = context.Compilation.GetSemanticModel(classDecl.SyntaxTree);
-                if (model.GetDeclaredSymbol(classDecl) is INamedTypeSymbol symbol) {
-                    run.GetPlan(symbol, classDecl);
+            var failed = new HashSet<SyntaxNode>();
+            foreach (var classDecl in receiver.ResolveCandidates()) {
+                try {
+                    var model = context.Compilation.GetSemanticModel(classDecl.SyntaxTree);
+                    if (model.GetDeclaredSymbol(classDecl) is INamedTypeSymbol symbol) {
+                        run.ReportIgnoredFields(symbol);
+                        run.GetPlan(symbol, classDecl);
+                    }
+                } catch (Exception e) when (!(e is OperationCanceledException)) {
+                    // Reported on the class the exception came from: a base of the candidate, when its plan
+                    // was being made on the way.
+                    ReportFailure(context, failed, run.FailUnfinished() ?? classDecl, e);
                 }
             }
 
@@ -138,17 +199,34 @@ namespace KenseiECS.Generators {
             // Init (and with it the injection) never runs.
             var checkedOverrides = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
             foreach (var classDecl in receiver.InitOverrides) {
-                var model = context.Compilation.GetSemanticModel(classDecl.SyntaxTree);
-                if (model.GetDeclaredSymbol(classDecl) is INamedTypeSymbol symbol && checkedOverrides.Add(symbol)) {
-                    run.CheckHandWrittenOverride(symbol);
+                try {
+                    var model = context.Compilation.GetSemanticModel(classDecl.SyntaxTree);
+                    if (model.GetDeclaredSymbol(classDecl) is INamedTypeSymbol symbol && checkedOverrides.Add(symbol)) {
+                        run.CheckHandWrittenOverride(symbol);
+                    }
+                } catch (Exception e) when (!(e is OperationCanceledException)) {
+                    // Only the warning KECS013 is lost; the classes it would name keep their Init.
+                    run.FailUnfinished();
                 }
             }
 
             var emitted = run.Plans.Where(p => p.Ok).ToList();
             var hints = HintNames(emitted);
             foreach (var plan in emitted) {
-                Emit(context, plan, hints[plan]);
+                try {
+                    Emit(context, plan, hints[plan]);
+                } catch (Exception e) when (!(e is OperationCanceledException)) {
+                    ReportFailure(context, failed, plan.Declaration, e);
+                }
             }
+        }
+
+        private static void ReportFailure(GeneratorExecutionContext context, HashSet<SyntaxNode> failed, TypeDeclarationSyntax declaration, Exception e) {
+            if (!failed.Add(declaration)) {
+                return;
+            }
+            string message = (e.Message ?? "").Replace('\r', ' ').Replace('\n', ' ');
+            context.ReportDiagnostic(Diagnostic.Create(GeneratorFailed, declaration.Identifier.GetLocation(), declaration.Identifier.ValueText, e.GetType().Name, message));
         }
 
         /// <summary>
@@ -168,6 +246,98 @@ namespace KenseiECS.Generators {
                     .GetMembers("Init").OfType<IMethodSymbol>().FirstOrDefault();
             }
 
+            private readonly HashSet<INamedTypeSymbol> _ignoredFieldsReported = new(SymbolEqualityComparer.Default);
+
+            /// <summary>
+            /// After an exception: the plans that were being resolved when it was thrown are in the table but
+            /// not finished. They get no Init, and a class derived from one of them is left out like the
+            /// subclass of any base with an error of its own.
+            /// </summary>
+            /// <returns> The declaration of the class whose analysis threw, when known. </returns>
+            public TypeDeclarationSyntax FailUnfinished() {
+                var finished = new HashSet<Plan>(Plans);
+                foreach (var plan in _plans.Values) {
+                    if (plan != null && !finished.Contains(plan)) {
+                        plan.Ok = false;
+                    }
+                }
+                var thrownAt = _thrownAt;
+                _thrownAt = null;
+                return thrownAt;
+            }
+
+            // The innermost class whose plan was being made when an exception passed through GetPlan.
+            private TypeDeclarationSyntax _thrownAt;
+
+            // An exception filter that only takes note: the exception goes on to Execute.
+            private bool NoteThrownAt(TypeDeclarationSyntax declaration) {
+                _thrownAt ??= declaration;
+                return false;
+            }
+
+            /// <summary>
+            /// KECS014 and KECS015: fields that carry an injection attribute and are left out of
+            /// the generated Init, a static field and the backing field of an auto-property or a
+            /// field-like event (<c>[field: Pool]</c>). Reported for every type with such a field,
+            /// also one that has no other injected field and therefore gets no Init at all: without
+            /// the report the field would stay null with nothing said.
+            /// </summary>
+            public void ReportIgnoredFields(INamedTypeSymbol symbol) {
+                symbol = symbol.OriginalDefinition;
+                if (!_ignoredFieldsReported.Add(symbol)) {
+                    return;
+                }
+                foreach (var field in symbol.GetMembers().OfType<IFieldSymbol>()) {
+                    string attribute = FirstInjectionAttribute(field);
+                    if (attribute == null) {
+                        continue;
+                    }
+                    if (field.AssociatedSymbol is IPropertySymbol property) {
+                        _context.ReportDiagnostic(Diagnostic.Create(BackingField, property.Locations[0], "Property", property.Name, attribute,
+                            "an auto-property", $"declare a field with [{attribute}] and return it from the property"));
+                    } else if (field.IsStatic && !field.IsImplicitlyDeclared) {
+                        _context.ReportDiagnostic(Diagnostic.Create(StaticField, field.Locations[0], field.Name, attribute));
+                    }
+                }
+                ReportEventBackingFields(symbol);
+            }
+
+            /// <summary>
+            /// KECS015 for a field-like event with <c>[field: Pool]</c>: the attribute goes on the backing field of the
+            /// event, which GetMembers does not list (unlike the backing field of an auto-property) and no public API
+            /// reaches, so the attribute lists are read from the syntax and bound.
+            /// </summary>
+            private void ReportEventBackingFields(INamedTypeSymbol symbol) {
+                foreach (var reference in symbol.DeclaringSyntaxReferences) {
+                    if (!(reference.GetSyntax() is TypeDeclarationSyntax declaration)) {
+                        continue;
+                    }
+                    SemanticModel model = null;
+                    foreach (var eventField in declaration.Members.OfType<EventFieldDeclarationSyntax>()) {
+                        string attribute = null;
+                        foreach (var list in eventField.AttributeLists) {
+                            if (list.Target == null || list.Target.Identifier.ValueText != "field") {
+                                continue;
+                            }
+                            foreach (var syntax in list.Attributes) {
+                                model ??= _context.Compilation.GetSemanticModel(declaration.SyntaxTree);
+                                var attributeClass = (model.GetSymbolInfo(syntax).Symbol as IMethodSymbol)?.ContainingType;
+                                if (attributeClass != null && IsInjectionAttributeClass(attributeClass)) {
+                                    attribute ??= ShortAttributeName(attributeClass);
+                                }
+                            }
+                        }
+                        if (attribute == null) {
+                            continue;
+                        }
+                        foreach (var variable in eventField.Declaration.Variables) {
+                            _context.ReportDiagnostic(Diagnostic.Create(BackingField, variable.Identifier.GetLocation(), "Event", variable.Identifier.ValueText, attribute,
+                                "a field-like event", $"remove the attribute, and declare a field with [{attribute}] for the injection"));
+                        }
+                    }
+                }
+            }
+
             // Null when the class has no injected fields (nothing to generate).
             public Plan GetPlan(INamedTypeSymbol symbol, TypeDeclarationSyntax declaration = null) {
                 symbol = symbol.OriginalDefinition;
@@ -175,17 +345,22 @@ namespace KenseiECS.Generators {
                     return plan;
                 }
                 declaration ??= FindDeclaration(symbol);
-                plan = declaration == null || !HasInjectedFields(symbol) ? null : Analyze(_context, symbol, declaration);
-                // Added before Resolve, so a malformed (cyclic) hierarchy cannot recurse forever.
-                _plans.Add(symbol, plan);
-                if (plan != null) {
-                    if (plan.Ok) {
-                        Resolve(plan);
+                try {
+                    plan = declaration == null || !HasInjectedFields(symbol) ? null : Analyze(_context, symbol, declaration);
+                    // Added before Resolve, so a malformed (cyclic) hierarchy cannot recurse forever.
+                    _plans.Add(symbol, plan);
+                    if (plan != null) {
+                        FaultForTests("plan", symbol);
+                        if (plan.Ok) {
+                            Resolve(plan);
+                        }
+                        if (plan.Ok) {
+                            ResolveOnInit(plan);
+                        }
+                        Plans.Add(plan);
                     }
-                    if (plan.Ok) {
-                        ResolveOnInit(plan);
-                    }
-                    Plans.Add(plan);
+                } catch (Exception) when (NoteThrownAt(declaration)) {
+                    throw;
                 }
                 return plan;
             }
@@ -237,7 +412,20 @@ namespace KenseiECS.Generators {
                     if (init == null) {
                         continue;
                     }
-                    string problem = OverrideProblem(current, init, ListsInitSystem(symbol));
+                    // A hand-written override (through any number of hand-written overrides above it) of the
+                    // Init a generated base gets: the compilation does not have that Init yet and binds the
+                    // override to whatever lies above the generated class, so the generated class decides.
+                    var overridden = init.IsOverride ? GeneratedInitOverriddenBy(current) : null;
+                    if (overridden != null) {
+                        var basePlan = GetPlan(overridden);
+                        if (basePlan == null || !basePlan.Ok) {
+                            // The generated base reported its own error; a second one here adds nothing.
+                            plan.Ok = false;
+                            return;
+                        }
+                    }
+                    string problem = OverrideProblem(current, init, ListsInitSystem(symbol), overridden != null)
+                        ?? HiddenFieldsProblem(current, init, ListsInitSystem(symbol), overridden != null);
                     if (problem == null) {
                         Chain(plan, current, callsBase: !init.IsAbstract);
                         return;
@@ -251,10 +439,18 @@ namespace KenseiECS.Generators {
                     // interface, and its OnInit is responsible for calling base.Init. Without that
                     // call the base Init (its injection, or the Init the interface ran) is skipped.
                     if (init.ExplicitInterfaceImplementations.Length == 0
-                        && (InheritsInjectedFields(baseType) || ImplementsInitSystem(current, init))
-                        && !CallsBaseInit(symbol)) {
-                        Fail(plan, current, $"{problem}, and '{symbol.Name}' lists IInitSystem itself, so its generated Init replaces the base Init, which then runs only through a base.Init(world, shared) call in OnInit; add that call");
-                        return;
+                        && (InheritsInjectedFields(baseType) || ImplementsInitSystem(current, init))) {
+                        if (!CallsBaseInit(symbol)) {
+                            Fail(plan, current, $"{problem}, and '{symbol.Name}' lists IInitSystem itself, so its generated Init replaces the base Init, which then runs only through a base.Init(world, shared) call in OnInit; add that call");
+                            return;
+                        }
+                        // The call is there, but C# binds it to another Init overload of a class in between
+                        // (Init(in World, SharedData), Init(World, object), ...): the base Init still never runs.
+                        var taker = OverloadTakingBaseInitCalls(symbol);
+                        if (taker != null) {
+                            Fail(plan, current, $"{problem}, and '{symbol.Name}' lists IInitSystem itself, so its generated Init replaces the base Init, which then runs only through a base.Init(world, shared) call in OnInit; the call written in '{symbol.Name}' goes to another Init overload, {taker.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat)}, so '{current.Name}.Init' never runs; rename that overload");
+                            return;
+                        }
                     }
                     plan.HidesBase = HidesInheritedInit(plan);
                     plan.ReplacedInit = current;
@@ -368,25 +564,82 @@ namespace KenseiECS.Generators {
                         current = basePlan.ChainTarget;
                         continue;
                     }
-                    var init = current.GetMembers("Init").OfType<IMethodSymbol>()
-                        .FirstOrDefault(m => m.MethodKind == MethodKind.Ordinary && !m.IsStatic && IsInitSignature(m));
+                    var init = OrdinaryInit(current);
                     if (init == null || !init.IsOverride) {
                         return current;
                     }
-                    if (init.OverriddenMethod != null) {
-                        current = init.OverriddenMethod.ContainingType;
-                        continue;
-                    }
-                    var generated = current.BaseType;
-                    while (generated != null && !(IsInSource(generated) && HasInjectedFields(generated))) {
-                        generated = generated.BaseType;
-                    }
-                    if (generated == null) {
+                    var overridden = OverrideTarget(current);
+                    if (overridden == null) {
                         return current;
                     }
-                    current = generated;
+                    current = overridden;
                 }
                 return current;
+            }
+
+            // The ordinary instance Init(World, SharedData) <type> declares itself, or null.
+            private static IMethodSymbol OrdinaryInit(INamedTypeSymbol type) {
+                return type.GetMembers("Init").OfType<IMethodSymbol>()
+                    .FirstOrDefault(m => m.MethodKind == MethodKind.Ordinary && !m.IsStatic && IsInitSignature(m));
+            }
+
+            // The class whose Init an `override Init(World, SharedData)` in <type> overrides once the generated
+            // code exists: the nearest base that gets a generated Init in this compilation or declares an
+            // ordinary Init(World, SharedData) itself. IMethodSymbol.OverriddenMethod cannot say it: the
+            // compilation the generator sees has no generated Init yet, so an override of one is bound to
+            // nothing, or to an Init further up that the generated one will hide or override.
+            private static INamedTypeSymbol OverrideTarget(INamedTypeSymbol type) {
+                for (var current = type.BaseType; current != null && current.SpecialType != SpecialType.System_Object; current = current.BaseType) {
+                    if ((IsInSource(current) && HasInjectedFields(current)) || OrdinaryInit(current) != null) {
+                        return current;
+                    }
+                }
+                return null;
+            }
+
+            // The class in this compilation whose generated Init the hand-written override of Init in <type>
+            // ends up overriding, directly or through hand-written overrides above it; null when the chain of
+            // overrides ends at a hand-written Init (or nowhere).
+            private static INamedTypeSymbol GeneratedInitOverriddenBy(INamedTypeSymbol type) {
+                var current = type;
+                // A malformed (cyclic) hierarchy must not loop forever.
+                for (int guard = 0; guard < 256; guard++) {
+                    var target = OverrideTarget(current);
+                    if (target == null) {
+                        return null;
+                    }
+                    if (IsInSource(target) && HasInjectedFields(target)) {
+                        return target;
+                    }
+                    var init = OrdinaryInit(target);
+                    if (init == null || !init.IsOverride) {
+                        return null;
+                    }
+                    current = target;
+                }
+                return null;
+            }
+
+            /// <summary>
+            /// The 2.1 layout needs a <c>base.Init(world, shared)</c> call in the class. When every such call
+            /// the class writes is bound by C# to an Init that is not Init(World, SharedData) (an overload of a
+            /// class in between takes the call, as it would take a generated one), returns that overload;
+            /// null when a call reaches an Init(World, SharedData) or cannot be judged (it does not bind, or
+            /// <c>base.Init</c> is not called but only named).
+            /// </summary>
+            private IMethodSymbol OverloadTakingBaseInitCalls(INamedTypeSymbol type) {
+                IMethodSymbol taker = null;
+                foreach (var access in BaseInitAccesses(type)) {
+                    if (!(access.Parent is InvocationExpressionSyntax invocation)) {
+                        return null;
+                    }
+                    var model = _context.Compilation.GetSemanticModel(access.SyntaxTree);
+                    if (!(model.GetSymbolInfo(invocation).Symbol is IMethodSymbol called) || IsInitSignature(called)) {
+                        return null;
+                    }
+                    taker ??= called;
+                }
+                return taker;
             }
 
             /// <summary>
@@ -477,6 +730,12 @@ namespace KenseiECS.Generators {
             /// the hiding warning silenced, and otherwise left out together with the call.
             /// </summary>
             private void ResolveOnInit(Plan plan) {
+                if (plan.Symbol.Name == "OnInit" || plan.Symbol.TypeParameters.Any(p => p.Name == "OnInit")) {
+                    // A member cannot have the name of its class (CS0542) or of one of its type parameters
+                    // (CS0102): no hook, and the class cannot declare one.
+                    plan.OnInit = OnInitMode.None;
+                    return;
+                }
                 bool implementsPartial = false, ownNonMethod = false;
                 IMethodSymbol own = null;
                 foreach (var member in plan.Symbol.GetMembers("OnInit")) {
@@ -500,7 +759,7 @@ namespace KenseiECS.Generators {
                 } else if (ownNonMethod) {
                     plan.OnInit = OnInitMode.None;
                 } else if (own != null) {
-                    if (own.IsOverride && plan.CallsBase && HookDeclaredInOrBelow(own, plan.ChainTarget)) {
+                    if (own.IsOverride && plan.CallsBase && ChainedInitCallsHook(own, plan.ChainTarget)) {
                         // The chained base Init sees the hook, so it is the one that calls it.
                         plan.OnInit = OnInitMode.None;
                     } else if (own.IsOverride && plan.ReplacedInit != null && HookDeclaredInOrBelow(own, plan.ReplacedInit)) {
@@ -514,6 +773,79 @@ namespace KenseiECS.Generators {
                 } else {
                     plan.OnInit = inherited ? OnInitMode.None : OnInitMode.Declare;
                 }
+            }
+
+            /// <summary>
+            /// Whether the Init of <paramref name="target"/>, which the generated Init of a derived class calls
+            /// as base.Init, ends up calling the hook that <paramref name="own"/> overrides. A hand-written Init
+            /// is taken to call the hooks it can see (declared in its class or below). A generated Init of this
+            /// compilation is known exactly: it calls the hook when its class has an OnInit of its own in the
+            /// chain of <paramref name="own"/> (the virtual call lands in the override), and otherwise only
+            /// through the Init it chains to, or, in the 2.1 layout, through the base.Init its OnInit calls.
+            /// A generated Init over a base that is not a system, or over an abstract Init, calls no base and
+            /// therefore no inherited hook: the derived class calls its override itself.
+            /// </summary>
+            private bool ChainedInitCallsHook(IMethodSymbol own, INamedTypeSymbol target) {
+                var current = target;
+                // A malformed (cyclic) hierarchy must not loop forever.
+                for (int guard = 0; guard < 256 && current != null; guard++) {
+                    if (!HookDeclaredInOrBelow(own, current)) {
+                        return false;
+                    }
+                    if (!IsInSource(current) && HasInjectedFields(current)) {
+                        // A generated class of another assembly (known by its visible injected fields). Its
+                        // plan is not at hand, but its Init is: an override was chained to the Init it
+                        // overrides (nothing to call over an abstract one), a first declaration calls no
+                        // base, except in the 2.1 layout over a system base, where its OnInit runs that
+                        // base. A class with only private injected fields there looks hand-written.
+                        if (OverridesHookOf(own, current)) {
+                            return true;
+                        }
+                        var compiled = OrdinaryInit(current);
+                        if (compiled == null) {
+                            return true;
+                        }
+                        if (!compiled.IsOverride) {
+                            return current.BaseType != null && IsInitSystem(current.BaseType);
+                        }
+                        if (compiled.OverriddenMethod == null) {
+                            return true;
+                        }
+                        if (compiled.OverriddenMethod.IsAbstract) {
+                            return false;
+                        }
+                        current = compiled.OverriddenMethod.ContainingType;
+                        continue;
+                    }
+                    if (!(IsInSource(current) && HasInjectedFields(current))) {
+                        return true;
+                    }
+                    var basePlan = GetPlan(current);
+                    if (basePlan == null || !basePlan.Ok) {
+                        return true;
+                    }
+                    if (basePlan.OnInit == OnInitMode.CallExisting && OverridesHookOf(own, current)) {
+                        return true;
+                    }
+                    if (basePlan.ReplacedInit != null) {
+                        return CallsBaseInit(basePlan.Symbol) && HookDeclaredInOrBelow(own, basePlan.ReplacedInit);
+                    }
+                    if (!basePlan.CallsBase) {
+                        return false;
+                    }
+                    current = basePlan.ChainTarget;
+                }
+                return false;
+            }
+
+            // Whether <own> is, or overrides, an OnInit(World, SharedData) declared in <type>.
+            private static bool OverridesHookOf(IMethodSymbol own, INamedTypeSymbol type) {
+                for (var method = own; method != null; method = method.IsOverride ? method.OverriddenMethod : null) {
+                    if (SymbolEqualityComparer.Default.Equals(method.ContainingType.OriginalDefinition, type.OriginalDefinition)) {
+                        return true;
+                    }
+                }
+                return false;
             }
 
             // Whether the first declaration of the hook <own> overrides is in <type> or one of its bases,
@@ -654,7 +986,9 @@ namespace KenseiECS.Generators {
             // Why a derived generated Init cannot override this base Init; null when it can.
             // derivedListsInit: the derived class lists IInitSystem itself, so the interface maps to
             // the generated Init, whatever the base's explicit implementation does.
-            private string OverrideProblem(INamedTypeSymbol type, IMethodSymbol init, bool derivedListsInit) {
+            // overridesGenerated: <init> is a hand-written override that ends up on the Init a generated base
+            // of this compilation gets (GeneratedInitOverriddenBy), which the runner always reaches.
+            private string OverrideProblem(INamedTypeSymbol type, IMethodSymbol init, bool derivedListsInit, bool overridesGenerated) {
                 if (init.ExplicitInterfaceImplementations.Length > 0) {
                     return $"'{type.Name}' implements IInitSystem.Init explicitly";
                 }
@@ -668,10 +1002,11 @@ namespace KenseiECS.Generators {
                     return $"'{type.Name}.Init' is not public";
                 }
                 if (init.IsOverride) {
-                    // In source an override may override a generated Init that does not exist yet
-                    // (nothing to check); otherwise, like a new virtual Init, it must be on the Init
+                    // An override of a generated Init is reached like that Init (the compilation cannot tell:
+                    // the generated Init does not exist yet, so OverriddenMethod is null or names an Init
+                    // above the generated class); otherwise, like a new virtual Init, it must be on the Init
                     // that IInitSystem.Init reaches.
-                    if (derivedListsInit || init.OverriddenMethod == null || ImplementsInitSystem(type, init)) {
+                    if (derivedListsInit || overridesGenerated || init.OverriddenMethod == null || ImplementsInitSystem(type, init)) {
                         return null;
                     }
                     return UnreachedOverrideProblem(type, init);
@@ -681,6 +1016,29 @@ namespace KenseiECS.Generators {
                     return $"'{type.Name}.Init' does not implement IInitSystem.Init (it hides the Init of its own base)";
                 }
                 return null;
+            }
+
+            /// <summary>
+            /// A class that lists IInitSystem itself is chained over a hand-written override of an Init the
+            /// runner does not reach (the interface then maps to the generated Init). Not when a class above
+            /// the first declaration of that Init has injected fields: that Init hides the one that fills
+            /// them, the generated base.Init would stop at it, and the fields would stay null without a word
+            /// (they did up to 2.4.0). Such a class is the 2.1 layout, as it is directly over the hiding Init:
+            /// its OnInit must call base.Init. Returns why; null when the override can be chained.
+            /// </summary>
+            private string HiddenFieldsProblem(INamedTypeSymbol type, IMethodSymbol init, bool derivedListsInit, bool overridesGenerated) {
+                if (!derivedListsInit || overridesGenerated || !init.IsOverride || init.OverriddenMethod == null || ImplementsInitSystem(type, init)) {
+                    return null;
+                }
+                var first = init;
+                while (first.IsOverride && first.OverriddenMethod != null) {
+                    first = first.OverriddenMethod;
+                }
+                var above = first.ContainingType.BaseType;
+                if (above == null || !InheritsInjectedFields(above)) {
+                    return null;
+                }
+                return $"'{type.Name}.Init' overrides '{first.ContainingType.Name}.Init', which does not implement IInitSystem.Init (it hides the Init of its own base, and a base above it has injected fields)";
             }
 
             // Why the runner never reaches an override of <init>, a hand-written override on <type> of an
@@ -780,18 +1138,61 @@ namespace KenseiECS.Generators {
                 return plan;
             }
 
+            // The generated partial goes into a file of its own, where a file-local type (C# 11) is a
+            // different, new type: the generated code would not compile.
+            var fileLocal = FileLocalOwner(symbol);
+            if (fileLocal != null) {
+                string subject = SymbolEqualityComparer.Default.Equals(fileLocal, symbol)
+                    ? $"Class '{symbol.Name}' has injected fields but is"
+                    : $"Class '{symbol.Name}' has injected fields but is nested in '{fileLocal.Name}', which is";
+                context.ReportDiagnostic(Diagnostic.Create(FileLocalType, classDecl.Identifier.GetLocation(), subject, fileLocal.Name));
+                return plan;
+            }
+
             if (!classDecl.Modifiers.Any(SyntaxKind.PartialKeyword)) {
                 context.ReportDiagnostic(Diagnostic.Create(NotPartial, classDecl.Identifier.GetLocation(), symbol.Name));
                 return plan;
             }
 
             foreach (var member in symbol.GetMembers().OfType<IMethodSymbol>()) {
-                bool namedInit = member.Name == "Init" && member.Parameters.Length == 2;
+                // The signature the generated Init has (static or not, any return type: both
+                // collide with it). Another Init(a, b) is an overload and stays next to it.
+                bool namedInit = IsInitSignature(member);
                 bool explicitInit = member.ExplicitInterfaceImplementations.Any(m => m.ContainingType.ToDisplayString() == "KenseiECS.IInitSystem");
                 if ((namedInit || explicitInit) && !member.IsImplicitlyDeclared && member.Locations.Any(l => l.IsInSource)) {
                     context.ReportDiagnostic(Diagnostic.Create(InitAlreadyDeclared, member.Locations[0], symbol.Name));
                     return plan;
                 }
+            }
+
+            // A member named Init that is not a method (field, property, event, nested type) takes the
+            // name of the generated Init (CS0102), and a class named Init cannot declare one (CS0542).
+            if (symbol.Name == "Init") {
+                context.ReportDiagnostic(Diagnostic.Create(InitNameTaken, classDecl.Identifier.GetLocation(), symbol.Name,
+                    "a member cannot have the name of its class (CS0542)", "the class"));
+                return plan;
+            }
+            // The same for a type parameter of the class (class S<Init>, CS0102).
+            foreach (var parameter in symbol.TypeParameters) {
+                if (parameter.Name == "Init") {
+                    context.ReportDiagnostic(Diagnostic.Create(InitNameTaken, parameter.Locations.FirstOrDefault() ?? classDecl.Identifier.GetLocation(), symbol.Name,
+                        "it has a type parameter named Init", "the type parameter"));
+                    return plan;
+                }
+            }
+            foreach (var member in symbol.GetMembers("Init")) {
+                if (member is IMethodSymbol || member.IsImplicitlyDeclared || !member.Locations.Any(l => l.IsInSource)) {
+                    continue;
+                }
+                string kind = member switch {
+                    IFieldSymbol _ => "field",
+                    IPropertySymbol _ => "property",
+                    IEventSymbol _ => "event",
+                    _ => "nested type",
+                };
+                context.ReportDiagnostic(Diagnostic.Create(InitNameTaken, member.Locations[0], symbol.Name,
+                    $"it declares a {kind} named Init", "the " + kind));
+                return plan;
             }
 
             plan.Containers = new List<INamedTypeSymbol>();
@@ -812,8 +1213,21 @@ namespace KenseiECS.Generators {
             return plan;
         }
 
+        // Tests only, set through reflection: makes the stage "plan" or "emit" of a class throw, to prove that an
+        // exception on one class leaves the others their Init (KECS020). Null in every real run.
+#pragma warning disable CS0649 // assigned only by the tests
+        private static Predicate<string> s_faultForTests;
+#pragma warning restore CS0649
+
+        private static void FaultForTests(string stage, INamedTypeSymbol symbol) {
+            if (s_faultForTests != null && s_faultForTests(stage + ":" + symbol.Name)) {
+                throw new InvalidOperationException("test fault at " + stage);
+            }
+        }
+
         private static void Emit(GeneratorExecutionContext context, Plan plan, string hintName) {
             var symbol = plan.Symbol;
+            FaultForTests("emit", symbol);
             var sb = new StringBuilder();
             sb.AppendLine("// <auto-generated by KenseiECS.Generators />");
             sb.AppendLine("#nullable disable");
@@ -920,7 +1334,8 @@ namespace KenseiECS.Generators {
         private static List<string> CollectFields(GeneratorExecutionContext context, INamedTypeSymbol symbol) {
             var lines = new List<string>();
             foreach (var field in symbol.GetMembers().OfType<IFieldSymbol>()) {
-                if (field.IsStatic) {
+                // Reported by ReportIgnoredFields (KECS014, KECS015).
+                if (!IsInjectable(field)) {
                     continue;
                 }
 
@@ -944,6 +1359,25 @@ namespace KenseiECS.Generators {
                     context.ReportDiagnostic(Diagnostic.Create(ReadonlyField, field.Locations[0], field.Name));
                     continue;
                 }
+                // A field is injected one way: as a filter ([Inc]/[Exc]/[Any] together), a pool, a
+                // group or shared data, the first of these that is present. The other kinds on
+                // the same field would be dropped without a word.
+                string applied = null;
+                foreach (string kind in new[] {
+                    inc != null ? "Inc" : exc != null ? "Exc" : any != null ? "Any" : null,
+                    pool != null ? "Pool" : null,
+                    group != null ? "Group" : null,
+                    shared != null ? "Shared" : null
+                }) {
+                    if (kind == null) {
+                        continue;
+                    }
+                    if (applied == null) {
+                        applied = kind;
+                    } else {
+                        context.ReportDiagnostic(Diagnostic.Create(ConflictingAttributes, field.Locations[0], field.Name, applied, kind));
+                    }
+                }
 
                 string target = "this." + Identifier(field.Name);
                 if (inc != null || exc != null || any != null) {
@@ -955,19 +1389,36 @@ namespace KenseiECS.Generators {
                         context.ReportDiagnostic(Diagnostic.Create(FilterWithoutInc, field.Locations[0], field.Name));
                         continue;
                     }
-                    if (TypeCount(inc) + TypeCount(any) == 0) {
+                    var incTypes = AttributeTypes(context.Compilation, inc);
+                    var excTypes = AttributeTypes(context.Compilation, exc);
+                    var anyTypes = AttributeTypes(context.Compilation, any);
+                    if (incTypes == null || excTypes == null || anyTypes == null) {
+                        // An attribute the compiler could not bind and whose types cannot be read from its
+                        // syntax either (`[Inc(typeof(` while typing): the compiler reports it, and a filter
+                        // built from a guess would only add errors in the generated file.
+                        continue;
+                    }
+                    if (incTypes.Count + anyTypes.Count == 0) {
                         context.ReportDiagnostic(Diagnostic.Create(FilterWithoutTypes, field.Locations[0], field.Name));
                         continue;
                     }
-                    if (!CheckComponentTypes(context, field, "Inc", inc)
-                        || !CheckComponentTypes(context, field, "Exc", exc)
-                        || !CheckComponentTypes(context, field, "Any", any)) {
+                    if (!CheckComponentTypes(context, field, "Inc", incTypes)
+                        || !CheckComponentTypes(context, field, "Exc", excTypes)
+                        || !CheckComponentTypes(context, field, "Any", anyTypes)) {
+                        continue;
+                    }
+                    if (!CheckVisibleTypes(context, field, "Inc", incTypes)
+                        || !CheckVisibleTypes(context, field, "Exc", excTypes)
+                        || !CheckVisibleTypes(context, field, "Any", anyTypes)) {
+                        continue;
+                    }
+                    if (!CheckNotExcluded(context, field, "Inc", incTypes, excTypes) || !CheckNotExcluded(context, field, "Any", anyTypes, excTypes)) {
                         continue;
                     }
                     var call = new StringBuilder("world.Filter()");
-                    AppendTypeCalls(call, "Inc", inc);
-                    AppendTypeCalls(call, "Exc", exc);
-                    AppendTypeCalls(call, "Any", any);
+                    AppendTypeCalls(call, "Inc", incTypes);
+                    AppendTypeCalls(call, "Exc", excTypes);
+                    AppendTypeCalls(call, "Any", anyTypes);
                     call.Append(".End()");
                     lines.Add($"{target} = {call};");
                 } else if (pool != null) {
@@ -988,7 +1439,9 @@ namespace KenseiECS.Generators {
                         Report(context, field, WrongFieldType, "Shared", "a reference type");
                         continue;
                     }
-                    string key = shared.ConstructorArguments.Length > 0 && shared.ConstructorArguments[0].Value is string s
+                    // Kind is checked first: Value throws on an array constant, which a broken attribute may hold.
+                    string key = shared.ConstructorArguments.Length > 0 && shared.ConstructorArguments[0].Kind == TypedConstantKind.Primitive
+                            && shared.ConstructorArguments[0].Value is string s
                         ? SymbolDisplay.FormatLiteral(s, quote: true)
                         : null;
                     string typeName = field.Type.ToDisplayString(Qualified);
@@ -1000,32 +1453,167 @@ namespace KenseiECS.Generators {
             return lines;
         }
 
-        private static void AppendTypeCalls(StringBuilder call, string method, AttributeData attribute) {
-            if (attribute == null || attribute.ConstructorArguments.Length == 0 || attribute.ConstructorArguments[0].IsNull) {
-                return;
+        private static void AppendTypeCalls(StringBuilder call, string method, List<ITypeSymbol> types) {
+            foreach (var type in types) {
+                call.Append('.').Append(method).Append('<').Append(type.ToDisplayString(Qualified)).Append(">()");
             }
-            foreach (var value in attribute.ConstructorArguments[0].Values) {
-                if (value.Value is ITypeSymbol type) {
-                    call.Append('.').Append(method).Append('<').Append(type.ToDisplayString(Qualified)).Append(">()");
-                }
-            }
-        }
-
-        private static int TypeCount(AttributeData attribute) {
-            return attribute == null || attribute.ConstructorArguments.Length == 0 || attribute.ConstructorArguments[0].IsNull
-                ? 0
-                : attribute.ConstructorArguments[0].Values.Count(v => v.Value is ITypeSymbol);
         }
 
         // Inc/Exc/Any<T> require `struct, IComponent`; report here instead of a constraint error in the .g.cs.
         // An error type may come from another generator, so leave it to the compiler.
-        private static bool CheckComponentTypes(GeneratorExecutionContext context, IFieldSymbol field, string method, AttributeData attribute) {
-            if (attribute == null || attribute.ConstructorArguments.Length == 0 || attribute.ConstructorArguments[0].IsNull) {
+        private static bool CheckComponentTypes(GeneratorExecutionContext context, IFieldSymbol field, string method, List<ITypeSymbol> types) {
+            foreach (var type in types) {
+                if (type.TypeKind != TypeKind.Error && !(type.IsValueType && type.AllInterfaces.Any(i => i.ToDisplayString() == "KenseiECS.IComponent"))) {
+                    context.ReportDiagnostic(Diagnostic.Create(NotAComponent, field.Locations[0], field.Name, type.ToDisplayString(), method));
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// The component types an [Inc], [Exc] or [Any] lists; empty for no attribute or no types, null when
+        /// they cannot be read. Normally they are the elements of the constructor argument (Type[]). A type
+        /// the compiler cannot resolve (a typo, or a type another source generator adds later) is an error
+        /// type there and keeps its name, but only when the array is written out
+        /// (<c>[Inc(new[] { typeof(X) })]</c>): in the usual params form (<c>[Inc(typeof(X))]</c>) Roslyn
+        /// hands over an error constant instead of an array, whose Values property throws. Up to 2.4.0 that
+        /// exception ended the whole generator run and no class of the assembly got its Init. The types are
+        /// then read from the typeof expressions of the attribute as written; the compiler reports the
+        /// unknown type itself.
+        /// </summary>
+        private static List<ITypeSymbol> AttributeTypes(Compilation compilation, AttributeData attribute) {
+            var types = new List<ITypeSymbol>();
+            if (attribute == null) {
+                return types;
+            }
+            if (attribute.ConstructorArguments.Length > 0 && attribute.ConstructorArguments[0].Kind == TypedConstantKind.Array) {
+                var argument = attribute.ConstructorArguments[0];
+                if (!argument.IsNull) {
+                    foreach (var value in argument.Values) {
+                        if (value.Kind != TypedConstantKind.Array && value.Value is ITypeSymbol type) {
+                            types.Add(type);
+                        }
+                    }
+                }
+                return types;
+            }
+            if (!(attribute.ApplicationSyntaxReference?.GetSyntax() is AttributeSyntax syntax)) {
+                return null;
+            }
+            if (syntax.ArgumentList == null || syntax.ArgumentList.Arguments.Count == 0) {
+                return types;
+            }
+            var model = compilation.GetSemanticModel(syntax.SyntaxTree);
+            foreach (var typeOf in syntax.ArgumentList.DescendantNodes().OfType<TypeOfExpressionSyntax>()) {
+                if (!(model.GetTypeInfo(typeOf.Type).Type is ITypeSymbol type)) {
+                    return null;
+                }
+                types.Add(type);
+            }
+            return types.Count == 0 ? null : types;
+        }
+
+        // KECS017: the generated Inc<T>/Exc<T>/Any<T> is in another file, where a file-local component type (or one
+        // nested in a file-local type, or with one as a type argument) cannot be named. The compiler allows it in the
+        // attribute: typeof in an attribute argument is not part of a member signature.
+        private static bool CheckVisibleTypes(GeneratorExecutionContext context, IFieldSymbol field, string method, List<ITypeSymbol> types) {
+            foreach (var type in types) {
+                var (owner, named) = FileLocalIn(type);
+                if (owner == null) {
+                    continue;
+                }
+                string listed = type.ToDisplayString();
+                string subject = SymbolEqualityComparer.Default.Equals(owner, named) && SymbolEqualityComparer.Default.Equals(named, type)
+                    ? $"Field '{field.Name}' lists '{listed}' in [{method}], which is"
+                    : $"Field '{field.Name}' lists '{listed}' in [{method}], which names '{owner.Name}', and '{owner.Name}' is";
+                context.ReportDiagnostic(Diagnostic.Create(FileLocalType, field.Locations[0], subject, owner.Name));
+                return false;
+            }
+            return true;
+        }
+
+        // The file-local type that <type> names (itself, a containing type or a type argument), with the named type
+        // that leads to it; (null, null) when there is none.
+        private static (INamedTypeSymbol Owner, INamedTypeSymbol Named) FileLocalIn(ITypeSymbol type) {
+            if (!(type is INamedTypeSymbol named)) {
+                return type is IArrayTypeSymbol array ? FileLocalIn(array.ElementType) : (null, null);
+            }
+            var owner = FileLocalOwner(named);
+            if (owner != null) {
+                return (owner, named);
+            }
+            foreach (var argument in named.TypeArguments) {
+                var found = FileLocalIn(argument);
+                if (found.Owner != null) {
+                    return found;
+                }
+            }
+            return (null, null);
+        }
+
+        // <type> or the outermost of its containing types when it is file-local, else null.
+        private static INamedTypeSymbol FileLocalOwner(INamedTypeSymbol type) {
+            for (var current = type; current != null; current = current.ContainingType) {
+                if (IsFileLocal(current)) {
+                    return current;
+                }
+            }
+            return null;
+        }
+
+        // A type declared `file` (C# 11). Read from the syntax: the Roslyn 3.8 API the generator is built against has
+        // neither SyntaxKind.FileKeyword nor INamedTypeSymbol.IsFileLocal, and a newer compiler parses `file` as a
+        // modifier token with that text. Only top-level types can be file-local.
+        private static bool IsFileLocal(INamedTypeSymbol type) {
+            if (type.ContainingType != null) {
+                return false;
+            }
+            foreach (var reference in type.DeclaringSyntaxReferences) {
+                var syntax = reference.GetSyntax();
+                var modifiers = syntax is BaseTypeDeclarationSyntax declaration ? declaration.Modifiers
+                    : syntax is DelegateDeclarationSyntax @delegate ? @delegate.Modifiers
+                    : default;
+                if (modifiers.Any(m => m.ValueText == "file")) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // KECS019: FilterBuilder.End throws for a type that is in [Exc] and also in [Inc] or [Any].
+        private static bool CheckNotExcluded(GeneratorExecutionContext context, IFieldSymbol field, string method, List<ITypeSymbol> types, List<ITypeSymbol> excluded) {
+            foreach (var type in types) {
+                if (excluded.Any(e => IsSameRuntimeType(e, type))) {
+                    context.ReportDiagnostic(Diagnostic.Create(IncludedAndExcluded, field.Locations[0], field.Name, type.ToDisplayString(), method));
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Whether two types are one type at run time. The symbols of W<(int a, int b)> and W<(int x, int y)>
+        // differ by the tuple element names, which exist only for the compiler: both are W<ValueTuple<int, int>>,
+        // and a filter that lists one in [Inc] and the other in [Exc] throws like any other.
+        private static bool IsSameRuntimeType(ITypeSymbol a, ITypeSymbol b) {
+            if (SymbolEqualityComparer.Default.Equals(a, b)) {
                 return true;
             }
-            foreach (var value in attribute.ConstructorArguments[0].Values) {
-                if (value.Value is ITypeSymbol type && type.TypeKind != TypeKind.Error && !(type.IsValueType && type.AllInterfaces.Any(i => i.ToDisplayString() == "KenseiECS.IComponent"))) {
-                    context.ReportDiagnostic(Diagnostic.Create(NotAComponent, field.Locations[0], field.Name, type.ToDisplayString(), method));
+            if (a is IArrayTypeSymbol arrayA && b is IArrayTypeSymbol arrayB) {
+                return arrayA.Rank == arrayB.Rank && IsSameRuntimeType(arrayA.ElementType, arrayB.ElementType);
+            }
+            if (!(a is INamedTypeSymbol namedA) || !(b is INamedTypeSymbol namedB)
+                || a.TypeKind == TypeKind.Error || b.TypeKind == TypeKind.Error
+                || !SymbolEqualityComparer.Default.Equals(namedA.OriginalDefinition, namedB.OriginalDefinition)
+                || namedA.TypeArguments.Length != namedB.TypeArguments.Length) {
+                return false;
+            }
+            if ((namedA.ContainingType == null) != (namedB.ContainingType == null)
+                || (namedA.ContainingType != null && !IsSameRuntimeType(namedA.ContainingType, namedB.ContainingType))) {
+                return false;
+            }
+            for (int i = 0; i < namedA.TypeArguments.Length; i++) {
+                if (!IsSameRuntimeType(namedA.TypeArguments[i], namedB.TypeArguments[i])) {
                     return false;
                 }
             }
@@ -1188,7 +1776,11 @@ namespace KenseiECS.Generators {
         }
 
         private static bool IsInjectionAttribute(AttributeData attribute) {
-            switch (attribute.AttributeClass?.ToDisplayString()) {
+            return attribute.AttributeClass != null && IsInjectionAttributeClass(attribute.AttributeClass);
+        }
+
+        private static bool IsInjectionAttributeClass(INamedTypeSymbol attributeClass) {
+            switch (attributeClass.ToDisplayString()) {
                 case IncAttribute:
                 case ExcAttribute:
                 case AnyAttribute:
@@ -1203,11 +1795,34 @@ namespace KenseiECS.Generators {
 
         private static bool HasInjectedFields(INamedTypeSymbol type) {
             foreach (var field in type.GetMembers().OfType<IFieldSymbol>()) {
-                if (!field.IsStatic && field.GetAttributes().Any(IsInjectionAttribute)) {
+                if (IsInjectable(field) && field.GetAttributes().Any(IsInjectionAttribute)) {
                     return true;
                 }
             }
             return false;
+        }
+
+        // A field the generated Init can assign: an instance field written in the class. Not a
+        // static one, and not the backing field of an auto-property ([field: Pool]), whose name
+        // cannot be written in code.
+        private static bool IsInjectable(IFieldSymbol field) {
+            return !field.IsStatic && !field.IsImplicitlyDeclared && field.AssociatedSymbol == null;
+        }
+
+        // "Pool" for a field with [Pool]: the first injection attribute on the field, or null.
+        private static string FirstInjectionAttribute(IFieldSymbol field) {
+            foreach (var attribute in field.GetAttributes()) {
+                if (IsInjectionAttribute(attribute)) {
+                    return ShortAttributeName(attribute.AttributeClass);
+                }
+            }
+            return null;
+        }
+
+        // "Pool" for KenseiECS.PoolAttribute.
+        private static string ShortAttributeName(INamedTypeSymbol attributeClass) {
+            string name = attributeClass.Name;
+            return name.EndsWith("Attribute", StringComparison.Ordinal) ? name.Substring(0, name.Length - "Attribute".Length) : name;
         }
 
         // A base in this compilation gets IInitSystem only from this generator run, which the
@@ -1271,10 +1886,34 @@ namespace KenseiECS.Generators {
                 "IncAttribute", "ExcAttribute", "AnyAttribute", "PoolAttribute", "GroupAttribute", "SharedAttribute"
             };
 
-            public List<TypeDeclarationSyntax> Candidates { get; } = new();
+            // Types with a field whose attribute has one of the names above.
+            private readonly List<TypeDeclarationSyntax> _candidates = new();
+
+            // An injection attribute can be written under another name:
+            // `using Req = KenseiECS.IncAttribute;` makes [Req] one. The alias may be declared in
+            // another file (a global using) or be visited after the field, so the attributes with
+            // other names are kept, with the type they are in, until every alias has been seen.
+            private readonly HashSet<string> _aliases = new();
+            private readonly List<KeyValuePair<string, TypeDeclarationSyntax>> _otherAttributes = new();
 
             // Classes with a hand-written `override ... Init(...)`: checked for KECS013.
             public List<ClassDeclarationSyntax> InitOverrides { get; } = new();
+
+            /// <summary>
+            /// The types that may have injected fields, found by the names of their attributes;
+            /// the caller checks the attribute classes. A type can be listed more than once.
+            /// </summary>
+            public List<TypeDeclarationSyntax> ResolveCandidates() {
+                var result = new List<TypeDeclarationSyntax>(_candidates);
+                if (_aliases.Count > 0) {
+                    foreach (var other in _otherAttributes) {
+                        if (_aliases.Contains(other.Key)) {
+                            result.Add(other.Value);
+                        }
+                    }
+                }
+                return result;
+            }
 
             public void OnVisitSyntaxNode(SyntaxNode node) {
                 if (node is MethodDeclarationSyntax method) {
@@ -1284,17 +1923,59 @@ namespace KenseiECS.Generators {
                     }
                     return;
                 }
-                if (!(node is FieldDeclarationSyntax field) || field.AttributeLists.Count == 0) {
-                    return;
-                }
-                foreach (var list in field.AttributeLists) {
-                    foreach (var attribute in list.Attributes) {
-                        string name = attribute.Name is QualifiedNameSyntax q ? q.Right.Identifier.Text : attribute.Name.ToString();
-                        if (Names.Contains(name) && field.Parent is TypeDeclarationSyntax owner) {
-                            Candidates.Add(owner);
-                            return;
+                if (node is UsingDirectiveSyntax usingDirective) {
+                    // Name is null for an alias of a type that is not a name (C# 12).
+                    if (usingDirective.Alias != null && usingDirective.Name != null && Names.Contains(SimpleName(usingDirective.Name))) {
+                        string alias = usingDirective.Alias.Name.Identifier.ValueText;
+                        _aliases.Add(alias);
+                        // An alias named ReqAttribute can be written [Req], like an attribute class.
+                        if (alias.Length > "Attribute".Length && alias.EndsWith("Attribute", StringComparison.Ordinal)) {
+                            _aliases.Add(alias.Substring(0, alias.Length - "Attribute".Length));
                         }
                     }
+                    return;
+                }
+                if (node is FieldDeclarationSyntax field) {
+                    Visit(field.AttributeLists, field.Parent, onlyFieldTarget: false);
+                } else if (node is PropertyDeclarationSyntax property) {
+                    // [field: Pool] on an auto-property puts the attribute on its backing field (KECS015).
+                    Visit(property.AttributeLists, property.Parent, onlyFieldTarget: true);
+                } else if (node is EventFieldDeclarationSyntax eventField) {
+                    // The same on a field-like event (KECS015).
+                    Visit(eventField.AttributeLists, eventField.Parent, onlyFieldTarget: true);
+                }
+            }
+
+            private void Visit(SyntaxList<AttributeListSyntax> lists, SyntaxNode parent, bool onlyFieldTarget) {
+                if (lists.Count == 0 || !(parent is TypeDeclarationSyntax owner)) {
+                    return;
+                }
+                foreach (var list in lists) {
+                    if (onlyFieldTarget && (list.Target == null || list.Target.Identifier.ValueText != "field")) {
+                        continue;
+                    }
+                    foreach (var attribute in list.Attributes) {
+                        string name = SimpleName(attribute.Name);
+                        if (Names.Contains(name)) {
+                            _candidates.Add(owner);
+                            return;
+                        }
+                        _otherAttributes.Add(new KeyValuePair<string, TypeDeclarationSyntax>(name, owner));
+                    }
+                }
+            }
+
+            // Pool for [Pool], [KenseiECS.Pool], [global::KenseiECS.Pool] and [K::Pool].
+            private static string SimpleName(NameSyntax name) {
+                switch (name) {
+                    case QualifiedNameSyntax qualified:
+                        return qualified.Right.Identifier.ValueText;
+                    case AliasQualifiedNameSyntax aliasQualified:
+                        return aliasQualified.Name.Identifier.ValueText;
+                    case SimpleNameSyntax simple:
+                        return simple.Identifier.ValueText;
+                    default:
+                        return name.ToString();
                 }
             }
         }

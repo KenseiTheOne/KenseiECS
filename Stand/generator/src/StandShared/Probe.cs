@@ -57,6 +57,14 @@ namespace StandShared {
         }
 
         public static bool IsInjected(FieldInfo field) {
+            if (field.Name.StartsWith("<")) {
+                // The backing field of an auto-property: [field: Pool] is never injected.
+                return false;
+            }
+            if (field.DeclaringType?.GetEvent(field.Name, BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly) != null) {
+                // The backing field of a field-like event (same name as the event): never injected either.
+                return false;
+            }
             foreach (var attribute in field.CustomAttributes) {
                 var type = attribute.AttributeType;
                 if (type.Namespace != "KenseiECS") {

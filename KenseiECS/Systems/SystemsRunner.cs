@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text;
 #if KENSEI_DEBUG
 using System.Diagnostics;
@@ -45,7 +46,9 @@ namespace KenseiECS {
     ///   over from the first system.
     ///   Run always cleans OneFrame components, even when a system throws.
     ///   Destroy runs IDestroySystem in reverse registration order, is a no-op
-    ///   on an uninitialized runner, and makes the runner re-initializable.
+    ///   on an uninitialized runner, and makes the runner re-initializable. A Destroy that
+    ///   throws does not stop the others: every system is destroyed, then the exception is
+    ///   rethrown (several: one flat AggregateException, in the order they were thrown).
     ///
     /// Every run system gets a Unity ProfilerMarker; under KENSEI_DEBUG per-system
     /// timings are also recorded and exposed through GetSystemInfo.
@@ -762,6 +765,11 @@ namespace KenseiECS {
                 throw;
             }
             _initialized = true;
+#if UNITY_EDITOR || KENSEI_DEBUG
+            if (_parent == null) {
+                WorldRegistry.RegisterRunner(this);
+            }
+#endif
         }
 
         // Marks, in Exception.Data, the AggregateException a failed Init throws, so that a parent
@@ -862,7 +870,10 @@ namespace KenseiECS {
         /// <summary>
         /// IRunSystem entry point, used when this runner is nested in another.
         /// Runs all enabled systems and removes this runner's OneFrame components,
-        /// without advancing the tick. While the runner is disabled it runs no systems and
+        /// without advancing the tick. The cleanup runs also when a system threw, for every OneFrame
+        /// type: if the cleanup of one type throws as well (a listener of its components), the other
+        /// types are still cleaned, and the first exception is the one Run reports (the system's, when
+        /// a system threw). While the runner is disabled it runs no systems and
         /// only removes the OneFrame types registered with cleanWhenDisabled. The outermost Run on
         /// the world (not one called from inside another runner's Run) then applies the listener
         /// removals queued by <see cref="WorldListenerExtensions.UnsubscribeLater{T}"/>, also when a
@@ -901,6 +912,8 @@ namespace KenseiECS {
                 return;
             }
 
+            // -1 while the systems run, then the OneFrame cleanup that is running.
+            int cleanup = -1;
             try {
                 for (int i = 0; i < _runSystems.Count; i++) {
                     if (!_runSystemEnabled[i]) {
@@ -929,9 +942,29 @@ namespace KenseiECS {
                     }
 #endif
                 }
-            } finally {
-                for (int i = 0; i < _oneFrameCleanups.Count; i++) {
+                for (cleanup = 0; cleanup < _oneFrameCleanups.Count; cleanup++) {
+                    _oneFrameCleanups[cleanup].Cleanup(world);
+                }
+            } catch {
+                // A system threw: the OneFrame cleanup still runs, for every type, and the system's
+                // exception is the one Run reports. Or the cleanup of one type threw (a listener of
+                // its components, AutoReset): the types after it are still cleaned before that
+                // exception leaves.
+                CleanOneFramesAfterFailure(world, cleanup + 1);
+                throw;
+            }
+        }
+
+        // The OneFrame cleanups from the given one on, while an exception is on its way out of Run: a
+        // cleanup that throws as well must neither replace that exception nor keep the types after it
+        // from being cleaned, so its own exception is dropped here.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void CleanOneFramesAfterFailure(World world, int from) {
+            for (int i = from; i < _oneFrameCleanups.Count; i++) {
+                try {
                     _oneFrameCleanups[i].Cleanup(world);
+                } catch {
+                    // The exception already on its way out is the one Run reports.
                 }
             }
         }
@@ -960,14 +993,28 @@ namespace KenseiECS {
 
         // Cleanup for a frame in which this runner is skipped: its cleanWhenDisabled one-frame
         // types, then the same for its inline groups, which are skipped with it. Phases are
-        // driven separately and are not touched.
+        // driven separately and are not touched. As in Run, a cleanup that throws (a listener of
+        // its components, AutoReset) does not stop the others: every type is cleaned, then the
+        // first exception leaves.
         private void CleanSkipped(World world) {
+            Exception first = null;
+            CleanSkippedCollecting(world, ref first);
+            if (first != null) {
+                ExceptionDispatchInfo.Capture(first).Throw();
+            }
+        }
+
+        private void CleanSkippedCollecting(World world, ref Exception first) {
             for (int i = 0; i < _skippedCleanups.Count; i++) {
-                _skippedCleanups[i].Cleanup(world);
+                try {
+                    _skippedCleanups[i].Cleanup(world);
+                } catch (Exception e) {
+                    first ??= e;
+                }
             }
             for (int i = 0; i < _inlineChildren.Count; i++) {
                 if (_inlineChildren[i]._hasSkipCleanup) {
-                    _inlineChildren[i].CleanSkipped(world);
+                    _inlineChildren[i].CleanSkippedCollecting(world, ref first);
                 }
             }
         }
@@ -976,7 +1023,8 @@ namespace KenseiECS {
         /// Call once on shutdown. Invokes Destroy() on all IDestroySystem in reverse registration
         /// order. No-op if Init has not completed: a failed Init has already destroyed the systems
         /// it initialized, and systems without IInitSystem are destroyed only here, after a
-        /// completed Init.
+        /// completed Init. If a Destroy throws, the other systems are still destroyed, as described
+        /// for Destroy(World).
         /// </summary>
         public void Destroy() {
             Destroy(_world);
@@ -988,8 +1036,37 @@ namespace KenseiECS {
         /// systems without IInitSystem. No-op if Init has not completed (after a failed Init too:
         /// its rollback has destroyed what it initialized); afterwards the runner can be
         /// initialized again.
+        /// If the Destroy of a system throws, every other system is still destroyed, nested runners
+        /// included; then the exception is rethrown as is, or, when more than one Destroy threw, one
+        /// flat AggregateException holds them all in the order they were thrown (never an
+        /// AggregateException of a nested runner inside it), as for the rollback of Init.
+        /// A nested runner of a class derived from SystemsRunner that implements
+        /// IDestroySystem.Destroy again is destroyed through that method, called once, like any
+        /// system; the systems of that runner are destroyed also when the method throws before it
+        /// calls this one, or never calls it.
         /// </summary>
         public void Destroy(World world) {
+            List<Exception> errors = null;
+            DestroyAll(world, ref errors);
+            if (errors == null) {
+                return;
+            }
+            if (errors.Count == 1) {
+                ExceptionDispatchInfo.Capture(errors[0]).Throw();
+            }
+            var failure = new AggregateException("SystemsRunner.Destroy: the Destroy of more than one system threw; every system was destroyed", errors);
+            failure.Data[DestroyFailureKey] = true;
+            throw failure;
+        }
+
+        // Marks, in Exception.Data, the AggregateException of a Destroy in which more than one system
+        // threw, so that a parent runner whose nested runner threw it through its own Destroy (see
+        // DestroyAll) merges it into its own instead of nesting it. As InitFailureKey.
+        private const string DestroyFailureKey = "KenseiECS.SystemsRunner.DestroyFailure";
+
+        // Destroy of this runner and, system by system, of its nested runners, collecting the
+        // exceptions: a Destroy that throws must not keep the systems after it from being destroyed.
+        private void DestroyAll(World world, ref List<Exception> errors) {
             if (!_initialized) {
                 return;
             }
@@ -997,7 +1074,30 @@ namespace KenseiECS {
             _initProgress = 0;
 
             for (int i = _destroySystems.Count - 1; i >= 0; i--) {
-                _destroySystems[i].Destroy(world);
+                var system = _destroySystems[i];
+                var nested = system as SystemsRunner;
+                if (nested != null && nested.GetType() == typeof(SystemsRunner)) {
+                    // A plain runner: its systems are walked here, with the same list of exceptions.
+                    nested.DestroyAll(world, ref errors);
+                    continue;
+                }
+                try {
+                    // A class derived from SystemsRunner may implement IDestroySystem.Destroy again
+                    // (its own teardown around the base call): it is called through the interface, once,
+                    // like the Destroy of any system.
+                    system.Destroy(world);
+                } catch (Exception e) {
+                    errors ??= new List<Exception>();
+                    if (e is AggregateException several && several.Data.Contains(DestroyFailureKey)) {
+                        // Several systems of the nested runner threw: its flat list joins this one.
+                        errors.AddRange(several.InnerExceptions);
+                    } else {
+                        errors.Add(e);
+                    }
+                }
+                // A derived Destroy that threw before it reached the base call, or does not make it,
+                // must not keep the runner's systems from being destroyed.
+                nested?.DestroyAll(world, ref errors);
             }
         }
 

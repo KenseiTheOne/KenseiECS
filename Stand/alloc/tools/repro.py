@@ -925,7 +925,10 @@ def check(items, folders, src, flavor, debug, runtimes, baseline=None):
         folder = folders.get(item["id"])
         if not folder:
             continue
-        t = T[item["scenario"]]
+        # A memory item (mem.<layout>.<types>.<filters>) is written from the template of
+        # mem.reserve_entities, as analyze.py asks for it: its own scenario id has no template.
+        sid = item["scenario"]
+        t = T["mem.reserve_entities" if sid.startswith("mem.") else sid]
         name = safe_name(item["id"])
         csproj = os.path.join(folder, name + ".csproj")
         dll, error = _build(csproj, name, src, flavor, debug)

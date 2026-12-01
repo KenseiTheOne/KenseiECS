@@ -1,0 +1,21 @@
+Mutant: rollback-wraps-original-250
+Kind: bug
+Class: lifecycle
+Configs: rel, dbg
+Since: 2.5.0
+Version-note: the SystemsRunner.Init of 2.5.0 (a root runner registers in the registry of the editor windows after its Init); rollback-wraps-original-222 is the same mutant for 2.2.2 to 2.4.0, rollback-wraps-original for 2.2.1 and older
+Expect: RUNNER-ROLLBACK-NOT-RETHROWN
+Why: Init wraps the original exception instead of rethrowing it
+
+diff --git a/KenseiECS/Systems/SystemsRunner.cs b/KenseiECS/Systems/SystemsRunner.cs
+--- a/KenseiECS/Systems/SystemsRunner.cs
++++ b/KenseiECS/Systems/SystemsRunner.cs
+@@ -762,7 +762,7 @@
+                     throw InitFailure(error, rollbackErrors);
+                 }
+                 // The original exception, or the flat InitFailure of a nested runner, unchanged.
+-                throw;
++                throw new InvalidOperationException("Init failed", error);
+             }
+             _initialized = true;
+ #if UNITY_EDITOR || KENSEI_DEBUG

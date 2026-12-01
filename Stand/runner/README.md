@@ -59,6 +59,7 @@ The profile (`src/Profile.cs`) starts from the version in the tree's `package.js
 | `RUNNER-SHARED-PROPERTY-TWO-SLOTS` (R-SHARED for a runner in two slots, `+shared` places): which `SharedData` such a runner sees | question: no document allows or forbids two slots | off: the second registration throws, the case cannot arise |
 | `RUNNER-DUPLICATE-NAME-RELEASE-LOOKUP` (R-DUPNAME): what a repeated name reaches in release | defect (2.1.0+): the second registration "silently replaces the first in the name lookup" | defect by the 2.2.2 lookup: a system or group and a phase with one name split it, in either order (`SetActive`/`IsActive`/`IndexOf` reach the system or group, `GetRunner` the last group or phase) |
 | `RUNNER-GROUP-START-STATE`: a group switched off before `AddGroup` starts enabled | question on 2.2.0, defect from 2.2.1 (the promise appeared in 2.2.1) | defect |
+| `RUNNER-DESTROY-THROWS`: `Destroy` when the `Destroy` of systems throws (a root system, the only system of a nested runner, several in both) | not checked: no document says what happens; the custom scenario records it as the contract question `Q-DESTROY-THROWS` | up to 2.4.0 the same question; from 2.5.0 a defect: every system is destroyed, nested runners system by system and left uninitialized (the next `Init` initializes them again), then the exception is rethrown as is, or several as one flat `AggregateException` in the order they were thrown (XML of `SystemsRunner` and `Destroy(World)`, runner.md, CHANGELOG) |
 
 Where the tree carries its documents — XML docs in the sources, `CHANGELOG.md`, a `docs/` folder next to
 the package — the sentence a rule rests on is looked up as well: a promise the tree's own documents make
@@ -155,7 +156,16 @@ new appears (no false positive on the corrected behaviour). The set covers:
   work with the world's run depth for `UnsubscribeLater`, so the loop and the OneFrame cleanup moved one level in):
   `oneframe-cleanup-not-finally-230`, `disabled-runner-runs-230`, `slot-flag-ignored-230`; the originals stop at
   2.2.2 (`Until: 2.2.2`). The 2.3.1 work in progress moved the loop into `RunSystems`: the `-230` twins stop at 2.3.0
-  and `-231` twins (`66`-`68`) take over.
+  and `-231` twins (`66`-`68`) take over. 2.5.0 moved the OneFrame cleanup into the protected
+  region of `RunSystems` (a cleanup that throws no longer hides the system's exception or stops the cleanup of the
+  other types): the `-231` twins stop at 2.4.0 and `-250` twins (`69`-`71`) take over. The same release made the `EcsBootstrap`
+  messages `protected virtual` and guarded them with a check that `Awake` created the world: `bootstrap-no-guard-222`
+  stops at 2.4.0 and `bootstrap-no-guard-250` (`72`) takes over. 2.5.0 also rewrote `Destroy` (a `Destroy` that
+  throws no longer stops the others), the end of a successful `Init` (a root runner registers in the registry of the
+  editor windows) and `CleanSkipped` (a cleanup that throws no longer stops the others): `destroy-forward-order`,
+  `rollback-wraps-original-222` and `skip-cleanup-no-cascade-222` stop at 2.4.0 and `-250` twins (`73`-`75`) take
+  over. `destroy-stops-at-throw-250` (`76`) rolls back the 2.5.0 fix of `Destroy` itself and must be caught by
+  `RUNNER-DESTROY-THROWS`.
 
 The patches written for the 2.2.0/2.2.1 code stop there (`Until: 2.2.1`): their code was rewritten, or, for the
 emulated fixes and the 2.2.2 emulations on the 2.2.1 code, 2.2.2 has the change itself (a clean base run is that

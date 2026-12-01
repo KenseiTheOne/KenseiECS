@@ -1,0 +1,22 @@
+Mutant: mut-changed-since-plain-compare
+Kind: bug
+Since: 2.5.0
+Version-note: rolls back a fix of 2.5.0 (CHANGELOG [Unreleased]); 2.4.0 and older trees have the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.4.0 (review of the core)
+Configs: rel, dbg
+Expect: known RV5 found
+Expect: defect change-version:wrap repro-verified
+Why: ChangedSince compares versions as plain ints also after the change counter started again past int.MaxValue: a write after the wrap is not seen against a bookmark taken before it
+
+diff --git a/KenseiECS/Core/ComponentPool.cs b/KenseiECS/Core/ComponentPool.cs
+--- a/KenseiECS/Core/ComponentPool.cs
++++ b/KenseiECS/Core/ComponentPool.cs
+@@ -193,7 +193,7 @@
+         public bool ChangedSince(int entityIndex, int version) {
+             int changed = ChangedVersion(entityIndex);
+             // Until the counter starts again versions are ordered as plain ints.
+-            return _changeCounterWrapped ? _world.ChangedAfterWrap(changed, version) : changed > version;
++            return changed > version;
+         }
+ 
+         // World.AgeChangeVersions, called when the counter wraps and at every aging point after that: a

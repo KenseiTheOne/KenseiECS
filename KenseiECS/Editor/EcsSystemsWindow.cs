@@ -1,4 +1,5 @@
 #if UNITY_EDITOR
+using System;
 using UnityEditor;
 using UnityEngine;
 
@@ -9,16 +10,44 @@ namespace KenseiECS.Editor {
     /// the last and peak run time of every run system.
     ///
     /// Open via menu: KenseiECS → Systems
-    /// Auto-discovers any MonoBehaviour implementing IEcsSystemsProvider (EcsBootstrap does).
+    /// Lists every live root runner (see EcsWorldPicker): those of MonoBehaviours implementing
+    /// IEcsSystemsProvider (EcsBootstrap does) first, then root runners initialized in code. It binds
+    /// the first one when none is picked; the dropdown in the toolbar switches between them. A runner
+    /// of a world left alive by a previous play session is listed last and is never bound automatically.
     /// </summary>
     public class EcsSystemsWindow : EditorWindow {
         private const float IndentWidth = 16f;
         private const float ToggleWidth = 18f;
         private const float PhaseWidth = 44f;
         private const float TypeWidth = 180f;
+        private const float MinTypeWidth = 70f;
+        private const float MinNameWidth = 60f;
         private const float TimingWidth = 64f;
+        private const float ResetPeaksWidth = 90f;
+        // What the toolbar style and the control margins take from a row.
+        private const float ToolbarPadding = 12f;
 
-        private static SystemsRunner _root;
+        // Held weakly, like every runner the windows list: showing a runner does not keep it (or its
+        // world) alive. OnGUI holds it for the length of one call (see _guiRoot).
+        private static WeakReference<SystemsRunner> _rootReference;
+
+        private static SystemsRunner Root {
+            get { return _rootReference != null && _rootReference.TryGetTarget(out var runner) ? runner : null; }
+            set {
+                if (value == null) {
+                    _rootReference = null;
+                } else if (value != Root) {
+                    _rootReference = new WeakReference<SystemsRunner>(value);
+                }
+            }
+        }
+
+        // The width of the Type column in this OnGUI: the same in the header and in every row.
+        private static float _typeWidth = TypeWidth;
+        private static readonly GUIContent TickContent = new GUIContent();
+        private static readonly GUIContent StateContent = new GUIContent();
+        private static readonly GUIContent NameContent = new GUIContent();
+        private static readonly GUIContent TypeContent = new GUIContent();
 
         private static GUIStyle _typeStyle;
         private static GUIStyle _disabledStyle;
@@ -28,6 +57,8 @@ namespace KenseiECS.Editor {
         private Vector2 _scrollPos;
         private double _lastRepaintTime;
         private double _lastAutoBindTime;
+        // The shown runner for the length of one OnGUI: the collector cannot take it mid-draw.
+        private SystemsRunner _guiRoot;
 
         private static GUIStyle TypeStyle {
             get {
@@ -88,7 +119,7 @@ namespace KenseiECS.Editor {
 
         private static void ClearRoot(PlayModeStateChange state) {
             if (state == PlayModeStateChange.ExitingEditMode || state == PlayModeStateChange.ExitingPlayMode) {
-                _root = null;
+                Root = null;
             }
         }
 
@@ -109,7 +140,7 @@ namespace KenseiECS.Editor {
 
             // Auto-bind at most once per second
             if (!IsRootValid()) {
-                _root = null;
+                Root = null;
                 if (now - _lastAutoBindTime > 1.0) {
                     _lastAutoBindTime = now;
                     TryAutoBind();
@@ -124,27 +155,20 @@ namespace KenseiECS.Editor {
         }
 
         private static bool IsRootValid() {
-            return IsLive(_root);
+            return IsLive(Root);
         }
 
-        // A provider may still hand out the runner of a world it has destroyed. Binding it, the
-        // window drops it on the next update and can find it first again on every later bind,
-        // so the live runner of another provider would never be shown.
         private static bool IsLive(SystemsRunner runner) {
-            return runner != null && runner.World != null && !runner.World.IsDestroyed;
+            return EcsWorldPicker.IsLive(runner);
         }
 
+        // The first live root runner: a provider's, else the first initialized in code. A provider
+        // that still hands out the runner of a world it has destroyed is skipped, so the live runner
+        // of another one is found.
         private static void TryAutoBind() {
-#if UNITY_2023_1_OR_NEWER
-            var behaviours = UnityEngine.Object.FindObjectsByType<MonoBehaviour>(FindObjectsSortMode.None);
-#else
-            var behaviours = UnityEngine.Object.FindObjectsOfType<MonoBehaviour>();
-#endif
-            foreach (var mb in behaviours) {
-                if (mb is IEcsSystemsProvider provider && IsLive(provider.Systems)) {
-                    _root = provider.Systems;
-                    return;
-                }
+            var runner = EcsWorldPicker.FirstRunner();
+            if (runner != null) {
+                Root = runner;
             }
         }
 
@@ -155,48 +179,104 @@ namespace KenseiECS.Editor {
             }
 
             if (!IsRootValid()) {
-                _root = null;
+                Root = null;
+                // Nothing is bound automatically to a runner left from a previous play session, and
+                // for up to a second to any other: what is listed can be picked meanwhile.
+                bool hasRunners = EcsWorldPicker.HasRunners();
+                if (hasRunners) {
+                    EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
+                    Root = EcsWorldPicker.RunnerPopup(null, position.width - ToolbarPadding);
+                    GUILayout.FlexibleSpace();
+                    EditorGUILayout.EndHorizontal();
+                }
                 EditorGUILayout.HelpBox(
-                    "No SystemsRunner found.\nAdd a MonoBehaviour implementing IEcsSystemsProvider (an EcsBootstrap subclass, for example) to your scene.",
+                    hasRunners
+                        ? "Pick a root runner in the dropdown above."
+                        : "No SystemsRunner found.\nAdd an EcsBootstrap (or another MonoBehaviour implementing IEcsSystemsProvider) to your scene, or Init a SystemsRunner in code.",
                     MessageType.Info);
                 return;
             }
 
-            DrawToolbar();
-            DrawHeader();
+            _guiRoot = Root;
+            try {
+                // A narrow window takes the room from the Type column, down to MinTypeWidth, and
+                // then from the names: the timings stay in the window.
+                float fixedWidth = ToggleWidth + 3 * IndentWidth + PhaseWidth + MinNameWidth + 32f;
+#if KENSEI_DEBUG
+                fixedWidth += 2 * TimingWidth;
+#endif
+                _typeWidth = Mathf.Clamp(position.width - fixedWidth, MinTypeWidth, TypeWidth);
 
-            _scrollPos = EditorGUILayout.BeginScrollView(_scrollPos);
-            DrawRootRow();
-            DrawRunner(_root, 1);
-            EditorGUILayout.EndScrollView();
+                _guiRoot = DrawToolbar(position.width);
+                if (_guiRoot == null) {
+                    return;
+                }
+                DrawHeader();
+
+                _scrollPos = EditorGUILayout.BeginScrollView(_scrollPos);
+                DrawRootRow(_guiRoot);
+                DrawRunner(_guiRoot, 1);
+                EditorGUILayout.EndScrollView();
+            } finally {
+                _guiRoot = null;
+            }
         }
 
         // =================================================================
         // Toolbar and header
         // =================================================================
 
-        private static void DrawToolbar() {
-            EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
+        // One row when the window has room for it; else the dropdown takes the first row and the
+        // tick, the state and Reset peaks the second, so nothing is cut or pushed out.
+        // Returns the runner to draw: the picked one.
+        private static SystemsRunner DrawToolbar(float windowWidth) {
+            var root = Root;
+            if (root == null) {
+                return null;
+            }
+            TickContent.text = $"Tick: {root.World.Tick}";
+            StateContent.text = root.IsInitialized ? "Initialized" : "Not initialized";
+            // The tick grows by a digit now and then: its room is that of a longer number.
+            float tickWidth = Mathf.Max(80f, EditorStyles.label.CalcSize(TickContent).x + 8f);
+            float stateWidth = EditorStyles.label.CalcSize(StateContent).x + 8f;
+            float restWidth = tickWidth + stateWidth + ToolbarPadding;
+#if KENSEI_DEBUG
+            restWidth += ResetPeaksWidth;
+#endif
+            float available = windowWidth - ToolbarPadding;
+            bool oneRow = EcsWorldPicker.RunnerPopupWidth(available) + restWidth <= windowWidth;
 
-            EditorGUILayout.LabelField($"Tick: {_root.World.Tick}", GUILayout.Width(100));
-            EditorGUILayout.LabelField(_root.IsInitialized ? "Initialized" : "Not initialized", GUILayout.Width(100));
+            EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
+            var picked = EcsWorldPicker.RunnerPopup(root, available);
+            if (picked != root) {
+                Root = picked;
+                root = picked;
+            }
+            if (!oneRow) {
+                GUILayout.FlexibleSpace();
+                EditorGUILayout.EndHorizontal();
+                EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
+            }
+            GUILayout.Label(TickContent, EditorStyles.label, GUILayout.Width(tickWidth));
+            GUILayout.Label(StateContent, EditorStyles.label, GUILayout.Width(stateWidth));
 
             GUILayout.FlexibleSpace();
 
 #if KENSEI_DEBUG
-            if (GUILayout.Button("Reset peaks", EditorStyles.toolbarButton, GUILayout.Width(90))) {
-                ResetTimings(_root);
+            if (GUILayout.Button("Reset peaks", EditorStyles.toolbarButton, GUILayout.Width(ResetPeaksWidth))) {
+                ResetTimings(root);
             }
 #endif
 
             EditorGUILayout.EndHorizontal();
+            return root;
         }
 
         private static void DrawHeader() {
             EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
             GUILayout.Space(ToggleWidth);
-            GUILayout.Label("System", EditorStyles.miniLabel, GUILayout.ExpandWidth(true));
-            GUILayout.Label("Type", EditorStyles.miniLabel, GUILayout.Width(TypeWidth));
+            GUILayout.Label("System", EditorStyles.miniLabel, GUILayout.MinWidth(MinNameWidth), GUILayout.ExpandWidth(true));
+            GUILayout.Label("Type", EditorStyles.miniLabel, GUILayout.Width(_typeWidth));
 #if KENSEI_DEBUG
             GUILayout.Label("Last ms", NumberStyle, GUILayout.Width(TimingWidth));
             GUILayout.Label("Peak ms", NumberStyle, GUILayout.Width(TimingWidth));
@@ -208,11 +288,11 @@ namespace KenseiECS.Editor {
         // System tree
         // =================================================================
 
-        private static void DrawRootRow() {
+        private static void DrawRootRow(SystemsRunner root) {
             EditorGUILayout.BeginHorizontal();
             GUILayout.Space(ToggleWidth);
-            GUILayout.Label("Root", EditorStyles.boldLabel, GUILayout.ExpandWidth(true));
-            GUILayout.Label(EditorTypeNames.Of(_root.GetType()), TypeStyle, GUILayout.Width(TypeWidth));
+            GUILayout.Label("Root", EditorStyles.boldLabel, GUILayout.MinWidth(MinNameWidth), GUILayout.ExpandWidth(true));
+            TypeLabel(EditorTypeNames.Of(root.GetType()));
 #if KENSEI_DEBUG
             GUILayout.Space(TimingWidth * 2);
 #endif
@@ -252,13 +332,16 @@ namespace KenseiECS.Editor {
             } else {
                 nameStyle = EditorStyles.label;
             }
-            GUILayout.Label(info.Name, nameStyle, GUILayout.ExpandWidth(true));
+            // A name or type longer than its column is cut; the tooltip has all of it.
+            NameContent.text = info.Name;
+            NameContent.tooltip = info.Name;
+            GUILayout.Label(NameContent, nameStyle, GUILayout.MinWidth(MinNameWidth), GUILayout.ExpandWidth(true));
 
             if (info.IsSeparatePhase) {
                 GUILayout.Label("phase", PhaseStyle, GUILayout.Width(PhaseWidth));
             }
 
-            GUILayout.Label(EditorTypeNames.Of(info.System.GetType()), TypeStyle, GUILayout.Width(TypeWidth));
+            TypeLabel(EditorTypeNames.Of(info.System.GetType()));
 
 #if KENSEI_DEBUG
             if (info.IsRunnable) {
@@ -271,6 +354,12 @@ namespace KenseiECS.Editor {
 #endif
 
             EditorGUILayout.EndHorizontal();
+        }
+
+        private static void TypeLabel(string type) {
+            TypeContent.text = type;
+            TypeContent.tooltip = type;
+            GUILayout.Label(TypeContent, TypeStyle, GUILayout.Width(_typeWidth));
         }
 
 #if KENSEI_DEBUG

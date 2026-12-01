@@ -5,9 +5,12 @@ namespace KenseiECS.Demo {
     /// Wave director: a ramping trickle of enemies plus periodic swarms and elites,
     /// all spawned just off-screen. Rate and cap scale with HordeGame.StressMultiplier.
     /// Shows: creating entities with World.CreateEntity + Add outside any iteration,
-    /// [Shared] config injected from SharedData, a tag component (Heavy).
+    /// [Shared] config injected from SharedData, a tag component (Heavy), and a component
+    /// (Swarm) whose filter switches the swarm loop on only while a swarm is being laid down.
     /// </summary>
     public partial class WaveSpawnSystem : IRunSystem {
+        [Inc(typeof(Swarm))] private Filter _swarms;
+        [Pool] private ComponentPool<Swarm> _swarmData;
         [Pool] private ComponentPool<Enemy> _enemies;
         [Shared] private GameConfig _config;
         [Shared] private GameRandom _rng;
@@ -37,27 +40,40 @@ namespace KenseiECS.Demo {
             // Swarm: a wall of fast enemies sweeping in from one side; the arc
             // widens over the run until, late on, it is a closing ring.
             // A big swarm is laid down over several frames, MaxSpawnsPerFrame at a time.
+            // A started swarm is a Swarm component on the game entity; a new one replaces
+            // a swarm still being laid down.
             if (t >= state.NextSwarm) {
                 state.NextSwarm = t + 40f;
                 int count = (int)MathF.Min((24f + t * 0.3f) * MathF.Max(1f, _config.StressMultiplier), 3000f);
-                state.SwarmTotal = count;
-                state.SwarmLeft = count;
-                state.SwarmArc = MathF.Min(MathF.PI * 2f, MathF.PI * (0.5f + t / 120f));
-                state.SwarmCenter = _rng.Range(0f, MathF.PI * 2f);
+                var swarm = new Swarm {
+                    Total = count,
+                    Left = count,
+                    Arc = MathF.Min(MathF.PI * 2f, MathF.PI * (0.5f + t / 120f)),
+                    Center = _rng.Range(0f, MathF.PI * 2f)
+                };
+                int game = world.GetSingletonEntity<GameState>().Index;
+                if (_swarmData.Has(game)) {
+                    _swarmData.Get(game) = swarm;
+                } else {
+                    _swarmData.Add(game, swarm);
+                }
             }
-            if (state.SwarmLeft > 0) {
+            // Runs only while a Swarm exists: no swarm, an empty filter, no work.
+            foreach (int e in _swarms) {
+                ref var swarm = ref _swarmData.Get(e);
                 float r = _config.SpawnDistance - 4f;
                 int swarmBudget = _config.MaxSpawnsPerFrame;
-                while (state.SwarmLeft > 0 && swarmBudget > 0 && _enemies.Count < _config.HardEnemyCap) {
-                    int i = state.SwarmTotal - state.SwarmLeft;
-                    float angle = state.SwarmCenter + (i / (float)state.SwarmTotal - 0.5f) * state.SwarmArc;
+                while (swarm.Left > 0 && swarmBudget > 0 && _enemies.Count < _config.HardEnemyCap) {
+                    int i = swarm.Total - swarm.Left;
+                    float angle = swarm.Center + (i / (float)swarm.Total - 0.5f) * swarm.Arc;
                     float jitter = _rng.Range(-1.5f, 1.5f);
                     Spawn(world, _config.Fast, playerPos.X + MathF.Cos(angle) * (r + jitter), playerPos.Y + MathF.Sin(angle) * (r + jitter), t);
-                    state.SwarmLeft--;
+                    swarm.Left--;
                     swarmBudget--;
                 }
-                if (_enemies.Count >= _config.HardEnemyCap) {
-                    state.SwarmLeft = 0;   // no room: drop the rest of the wave
+                // Laid down, or no room left (the rest of the wave is dropped): the swarm ends.
+                if (swarm.Left == 0 || _enemies.Count >= _config.HardEnemyCap) {
+                    _swarmData.Remove(e);
                 }
             }
 

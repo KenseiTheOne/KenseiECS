@@ -1,0 +1,24 @@
+Mutant: mut-throw-no-settle
+Kind: bug
+Since: 2.5.0
+Version-note: rolls back a fix of 2.5.0 (CHANGELOG [Unreleased]); 2.4.0 and older trees have the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.4.0 (review of the core)
+Configs: rel, dbg
+Expect: known RV3 found
+Expect: defect throw:filter-listener-on-remove repro-verified
+Expect: defect throw:filter-listener-on-add repro-verified
+Expect: defect throw:world-listener-last-component repro-verified
+Why: after a filter or world listener threw in the middle of an Add or Remove, the filters not reached yet are left as they were and the entity that lost its last component is not destroyed
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -1950,7 +1950,7 @@
+         // UpdateFiltersOfDying; it leaves the others as the destroy removes its components.
+         [MethodImpl(MethodImplOptions.NoInlining)]
+         internal void SettleAfterListenerThrew(int entityIndex) {
+-            if (IsDestroyed) {
++            if (IsDestroyed || entityIndex >= 0) {
+                 // The listener destroyed the world before it threw.
+                 return;
+             }

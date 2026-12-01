@@ -1,0 +1,7 @@
+--- a/Core/World.cs
++++ b/Core/World.cs
+@@ -2657,3 +2657,3 @@
+                     }
+-                    var listener = listeners[i];
++                    var listener = kind == NotifyAdded && i < _eventListeners.Length ? _eventListeners[i] : listeners[i];
+                     _notify[depth].Told = i;

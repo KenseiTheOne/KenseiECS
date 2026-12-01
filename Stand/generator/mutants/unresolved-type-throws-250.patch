@@ -1,0 +1,24 @@
+Mutant: unresolved-type-throws-250
+Kind: bug
+Since: 2.5.0
+Version-note: the reading of unresolved types and the per-class safety net exist from 2.5.0
+Expect: R-CRASH, R-FIELDS-NULL
+Why: Rollback of a 2.5.0 fix (NF12): the types of [Inc]/[Exc]/[Any] are read from the constructor argument whatever it is, so a type the compilation cannot resolve in the params form ([Inc(typeof(X))]) throws (TypedConstant is not an array), and without the safety net around each class the exception ends the generator run: CS8785, no system of the assembly gets its Init, as up to 2.4.0 (guide 2.5.0: 'is left to the compiler: the filter is written with the name as given, and every other system keeps its Init').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -170,5 +170,5 @@
+                         run.GetPlan(symbol, classDecl);
+                     }
+-                } catch (Exception e) when (!(e is OperationCanceledException)) {
++                } catch (Exception e) when (e is OperationCanceledException) {
+                     // Reported on the class the exception came from: a base of the candidate, when its plan
+                     // was being made on the way.
+@@ -1400,5 +1400,5 @@
+                 return types;
+             }
+-            if (attribute.ConstructorArguments.Length > 0 && attribute.ConstructorArguments[0].Kind == TypedConstantKind.Array) {
++            if (attribute.ConstructorArguments.Length > 0) {
+                 var argument = attribute.ConstructorArguments[0];
+                 if (!argument.IsNull) {

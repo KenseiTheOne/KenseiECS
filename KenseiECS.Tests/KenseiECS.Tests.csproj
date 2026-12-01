@@ -6,6 +6,9 @@
         <Nullable>disable</Nullable>
         <IsPackable>false</IsPackable>
         <DefineConstants Condition="'$(KenseiDebug)'=='true'">$(DefineConstants);KENSEI_DEBUG</DefineConstants>
+        <!-- -p:KenseiIl2Cpp=true compiles the package's IL2CPP code paths (ENABLE_IL2CPP: the raw-array
+             Filter.Enumerator, the Il2CppSetOption attributes) so the tests run them on .NET. -->
+        <DefineConstants Condition="'$(KenseiIl2Cpp)'=='true'">$(DefineConstants);ENABLE_IL2CPP</DefineConstants>
     </PropertyGroup>
 
     <ItemGroup>

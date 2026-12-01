@@ -1,0 +1,23 @@
+Mutant: mut-load-listener-blind
+Kind: bug
+Since: 2.5.0
+Version-note: rolls back a fix of 2.5.0 (CHANGELOG [Unreleased]); 2.4.0 and older trees have the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.4.0 (review of the core)
+Configs: rel, dbg
+Expect: known RV2 found
+Expect: defect load:listener-destroys-entity repro-verified
+Expect: defect load:listener-derives-component repro-verified
+Why: Load adds every stored component without looking at what a listener did to the entity: components of an entity a listener destroyed land on the freed slot, and a component a listener derived makes Load throw
+
+diff --git a/KenseiECS/Core/ComponentPool.cs b/KenseiECS/Core/ComponentPool.cs
+--- a/KenseiECS/Core/ComponentPool.cs
++++ b/KenseiECS/Core/ComponentPool.cs
+@@ -973,7 +973,7 @@
+                 }
+             }
+ 
+-            if (generation != 0) {
++            if (generation < 0) {
+                 // Pool and filter listeners run during Load. One of a component restored before may
+                 // have destroyed the entity, and put an entity of its own into the slot: the rest of
+                 // the restored entity's components are dropped then, as CreateEntity and CopyEntity

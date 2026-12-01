@@ -8,13 +8,19 @@ Everything systems share that is not a component (config, the spatial grid, the 
 
 <<< @/../Demo/Game/HordeGame.cs#shared-data{csharp}
 
-The 22 systems are split into two named phases, `sim` and `render`, that hang off one root [`SystemsRunner`](../concepts/runner.md). The root owns `SharedData`. The demo calls only `Warmup`, which runs `Init` (cascading to both phases) and then pre-touches pools and filters so the first frames allocate less:
+The 22 systems are split into two named phases, `sim` and `render`, that hang off one root [`SystemsRunner`](../concepts/runner.md). The gameplay systems sit in `sim` as one inline group, `gameplay`, so the game can pause them without touching the phase's own switch, which belongs to the inspector. The root owns `SharedData`. The demo calls only `Warmup`, which runs `Init` (cascading to both phases) and then pre-touches pools and filters so the first frames allocate less:
 
 <<< @/../Demo/Game/HordeGame.cs#runner{csharp}
 
-Each frame the host calls `HordeGame.Tick`. Input and the frame time go into [singletons](../guides/singletons.md) on the game entity, `sim` runs only while the game is playing, and `render` runs every frame, so the level-up screen still draws the frozen horde. Because the phases are driven directly rather than through the root's `Run`, the tick advances `World.NextTick` itself ([nested runners](../concepts/runner.md#nested-runners)):
+Each frame the host calls `HordeGame.Tick`. Input and the frame time go into [singletons](../guides/singletons.md) on the game entity, then both phases run: `render` every frame, so the level-up screen still draws the frozen horde, and `sim` whenever time has passed. Because the phases are driven directly rather than through the root's `Run`, the host advances the tick with `World.NextTick` itself ([nested runners](../concepts/runner.md#nested-runners)), and only on a frame the game plays. A paused frame is not a simulation frame: `steer` alternates on the parity of the tick and the grid is simulation state, so both stay as the last played frame left them, and a run does not depend on how long a level-up screen stays open:
 
 <<< @/../Demo/Game/HordeGame.cs#tick{csharp}
+
+The host does not look at the game status before it runs `sim`, and no system does either. Pausing a whole phase is the runner's job: on the level-up screen and at game over the host switches the `gameplay` group off with `SetActive`, and `sim.Run()` then runs no systems and keeps the group's [OneFrame](../guides/one-frame.md) events until it runs again. The group's switch (`IsEnabled`) is also what the tick above asks before it advances. `SyncPause` is called after everything that can change the status: a `sim` run (a level-up, a death), `ChooseUpgrade` and `Restart`.
+
+<<< @/../Demo/Game/HordeGame.cs#pause{csharp}
+
+Inside the systems the same idea is a tag and a filter ([rule 1 for AI agents](./ai-agents.md#_1-a-marker-component-switches-a-system-on-not-an-if-in-run)): `contact` tags a dead player with `Dead`, and `level-up` offers upgrades only through an `[Exc(typeof(Dead))]` filter, so a death and a level-up in the same frame end the run; `spawner` lays a swarm down only while a `Swarm` component exists.
 
 **Try it in the demo:** open the inspector (<kbd>&#96;</kbd> or the **ECS** button) and untick the `render` phase. The sprites disappear while the simulation and the camera keep going.
 
@@ -60,7 +66,7 @@ Two systems read the same events and know nothing about each other or about the 
 
 <<< @/../Demo/Game/Systems/KnockbackSystem.cs#knockback{csharp}
 
-**When they are cleared:** `EventBuffer<Hit>`, `Died` and `XpGained` are registered as [OneFrame](../guides/one-frame.md) on the `sim` runner. The runner removes them at the end of its `Run`, after `lifetime`, the last system, so every consumer between the producers and the end of the phase sees them, and nobody sees them the next frame. The pooled event lists are recycled, not reallocated. This is why the order in the runner matters: producers first, consumers after them.
+**When they are cleared:** `EventBuffer<Hit>`, `Died` and `XpGained` are registered as [OneFrame](../guides/one-frame.md) on the `gameplay` group, the runner inside the `sim` phase that holds the gameplay systems. The group removes them at the end of its `Run`, after `lifetime`, the last system, so every consumer between the producers and the end of the group sees them, and nobody sees them the next frame. The pooled event lists are recycled, not reallocated. This is why the order in the runner matters: producers first, consumers after them.
 
 <<< @/../Demo/Game/HordeGame.cs#one-frame{csharp}
 

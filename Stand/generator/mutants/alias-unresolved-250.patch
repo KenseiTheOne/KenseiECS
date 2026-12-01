@@ -1,0 +1,16 @@
+Mutant: alias-unresolved-250
+Kind: bug
+Since: 2.5.0
+Version-note: the alias resolution of the 2.5.0 receiver
+Expect: R-GEN-MISSING, R-FIELDS-NULL
+Why: Rollback of a 2.5.0 fix: attributes written through a using alias ([InjPool] for KenseiECS.PoolAttribute) are no longer resolved, a class whose fields are all marked that way gets no Init (guide 2.5.0: 'The attributes are recognised by their classes, not by how they are written').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -1377,4 +1377,4 @@
+                 var result = new List<TypeDeclarationSyntax>(_candidates);
+-                if (_aliases.Count > 0) {
++                if (_aliases.Count < 0) {
+                     foreach (var other in _otherAttributes) {
+                         if (_aliases.Contains(other.Key)) {

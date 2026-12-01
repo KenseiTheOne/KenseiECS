@@ -1,0 +1,24 @@
+Mutant: skip-cleanup-no-cascade-250
+Kind: bug
+Class: oneframe
+Configs: rel, dbg
+Since: 2.5.0
+Version-note: the CleanSkipped of 2.5.0 (a cleanup that throws does not stop the others); skip-cleanup-no-cascade-222 is the same mutant for 2.2.2 to 2.4.0, skip-cleanup-no-cascade for 2.2.1 and older
+Expect: RUNNER-ONEFRAME-NOT-REMOVED-SKIP
+Why: cleanWhenDisabled does not cascade into the groups nested in a skipped runner
+
+diff --git a/KenseiECS/Systems/SystemsRunner.cs b/KenseiECS/Systems/SystemsRunner.cs
+--- a/KenseiECS/Systems/SystemsRunner.cs
++++ b/KenseiECS/Systems/SystemsRunner.cs
+@@ -1012,11 +1012,6 @@
+                     first ??= e;
+                 }
+             }
+-            for (int i = 0; i < _inlineChildren.Count; i++) {
+-                if (_inlineChildren[i]._hasSkipCleanup) {
+-                    _inlineChildren[i].CleanSkippedCollecting(world, ref first);
+-                }
+-            }
+         }
+ 
+         /// <summary>

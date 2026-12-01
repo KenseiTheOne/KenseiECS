@@ -72,18 +72,20 @@ namespace KenseiStand.Generator {
                 CheckRun(p, contract, obs, run, result);
             }
             ApplyClaims(contract.Claims, result);
-            // A missing documented error is only worth a question when nothing worse happened to the class.
-            var serious = new HashSet<string>(result.Where(v => !v.Question && v.Severity != "note" && !v.Documented && v.Rule != "R-KECS-TEXT").Select(v => v.ClassId ?? ""));
-            result.RemoveAll(v => v.Rule == "R-MISSING-KECS" && serious.Contains(v.ClassId ?? ""));
+            // A missing documented error is only worth a question when nothing worse happened to the class. A missing error
+            // whose absence is a defect of its own (2.5.0: KECS019) is the finding and stays.
+            var serious = new HashSet<string>(result.Where(v => !v.Question && v.Severity != "note" && !v.Documented && v.Rule != "R-KECS-TEXT" && v.Rule != "R-MISSING-KECS").Select(v => v.ClassId ?? ""));
+            result.RemoveAll(v => v.Rule == "R-MISSING-KECS" && v.Question && serious.Contains(v.ClassId ?? ""));
             // A class whose injected fields are all marked through a using alias is documented to get
-            // nothing (docs/architecture.md: the receiver looks for the short attribute names); whatever
-            // follows from that is a contract question, not a finding.
+            // nothing up to 2.4.0 (docs/architecture.md: the receiver looks for the short attribute names);
+            // whatever follows from that is a contract question, not a finding. From 2.5.0 the attributes are
+            // recognised by their classes (claim alias-injected-250) and such a class is held to the contract.
             foreach (var v in result) {
                 if (v.Severity == "note" || v.Key.StartsWith("ALIAS|") || v.Key == "MISSING|alias") {
                     continue;
                 }
                 var involved = new[] { p.Cls(v.ClassId), p.Cls(v.RunId) }.Where(c => c != null).SelectMany(c => new[] { c }.Concat(p.Ancestors(c)));
-                var alias = involved.FirstOrDefault(Contract.IsAliasOnly);
+                var alias = involved.FirstOrDefault(contract.AliasIgnored);
                 if (alias != null) {
                     v.Severity = "question";
                     v.Class = "alias-attribute";
@@ -200,19 +202,47 @@ namespace KenseiStand.Generator {
                 });
             }
 
+            // The severity of each KECS id: errors KECS001-KECS012, warnings KECS013-KECS016 (the guide, Diagnostics).
+            foreach (var d in unit.GeneratorDiagnostics.Where(d => d.Id.StartsWith("KECS")).GroupBy(d => d.Id + "|" + d.Severity).Select(g => g.First())) {
+                string documented = DocumentedSeverity(d.Id);
+                if (documented == null || d.Severity == documented) {
+                    continue;
+                }
+                result.Add(new Violation {
+                    Rule = "R-KECS-SEVERITY", Class = "misleading-diagnostic", Severity = "medium", ClassId = d.ClassId,
+                    Key = $"SEVERITY|{d.Id}|{d.Severity}",
+                    Message = $"{unit.Asm}: {d.Id} is reported as {d.Severity?.ToLowerInvariant() ?? "?"}, the documents make it {documented.ToLowerInvariant()}" +
+                              (documented == "Warning" ? " (the code compiles, the build should not fail)" : " (the build should fail)") + $": {d.Message}",
+                    Doc = DocDiagnosticsTable, Claim = ClaimDiagnostics,
+                });
+            }
+
             var reportedBy = unit.GeneratorDiagnostics.Where(d => d.Id.StartsWith("KECS"))
                 .GroupBy(d => d.ClassId ?? "").ToDictionary(g => g.Key, g => g.ToList());
             foreach (var c in p.ActiveClasses(unit.Asm)) {
                 var e = contract.For(c);
                 reportedBy.TryGetValue(c.Id, out var mine);
-                var ids = mine?.Select(d => d.Id).Distinct().OrderBy(x => x).ToList() ?? new List<string>();
+                var all = mine?.Select(d => d.Id).Distinct().OrderBy(x => x).ToList() ?? new List<string>();
+                // 2.5.0: the field warnings the class must get, whatever else it gets; a missing one is the lost signal itself.
+                if (!crashed) {
+                    foreach (var w in e.Warnings.Where(w => !all.Contains(w))) {
+                        string subject = Contract.FieldWarningSubjects(c, w).Select(f => f.Name.TrimStart('@')).FirstOrDefault();
+                        result.Add(new Violation {
+                            Rule = "R-MISSING-WARNING", Class = "missing-diagnostic", Severity = "medium", ClassId = c.Id,
+                            Key = $"MISSINGWARN|{w}|{Contract.FieldWarningMechanism(c, w)}",
+                            Message = $"{c.Plain}: no {w} for '{subject}' ({Contract.FieldWarningMechanism(c, w)}): the field is marked for injection, is not injected and nothing is said",
+                            Doc = DocFieldWarnings, Claim = Contract.FieldWarningClaim(c, w),
+                        });
+                    }
+                }
+                var ids = all.Where(id => !e.Warnings.Contains(id)).ToList();
                 switch (e.Kind) {
                     case ExpKind.Works:
                         if (ids.Count > 0) {
                             result.Add(new Violation {
                                 Rule = "R-FALSE-KECS", Class = "false-diagnostic", Severity = "medium", ClassId = c.Id,
                                 Key = $"FALSE|{string.Join("/", ids)}|{e.Shape}",
-                                Message = $"{string.Join(", ", ids)} on {c.Plain}, a layout the documents support ({e.Layout}): {mine[0].Message}",
+                                Message = $"{string.Join(", ", ids)} on {c.Plain}, a layout the documents support ({e.Layout}): {mine.First(d => ids.Contains(d.Id)).Message}",
                                 Doc = e.Doc, Claim = e.Claim,
                             });
                         }
@@ -303,6 +333,14 @@ namespace KenseiStand.Generator {
                 string token = NormToken(first.Token);
                 bool keyword = token == "keyword" || KeywordInvolved(p, p.Cls(first.ClassId));
                 string mechanism = MemberMechanism(p, first.ClassId, token);
+                if (mechanism == "" && p.Cls(first.ClassId)?.Fields.Any(f => f.Property) == true) {
+                    // A [field: ...] auto-property of the class: its compiler-named backing field in the generated Init (NF6).
+                    mechanism = "|backing-field";
+                }
+                if ((mechanism == "" || mechanism == "|other") && p.Cls(first.ClassId) is ClassModel taker && taker.IsGenerated && (Contract.TakesInitName(taker) || taker.Plain == "OnInit")) {
+                    // A member named Init next to the generated Init (CS0102), or a class named Init or OnInit (CS0542) (NF7).
+                    mechanism = "|init-name";
+                }
                 // The generated partial OnInit over a hand-written OnInit(World, SharedData) hook of a base (GN4): no document
                 // covers it before 2.2.2, which promises the hook override (claim hook-222); a question until then.
                 bool hook = !keyword && token == "OnInit" && mechanism == "|hook";
@@ -407,7 +445,7 @@ namespace KenseiStand.Generator {
                 if (explained) {
                     continue;
                 }
-                bool alias = c.IsGenerated && c.Fields.Where(f => !f.Static).All(f => f.Spelling == "alias");
+                bool alias = contract.AliasIgnored(c);
                 bool abstract21 = !contract.Is22 && d.Id == "CS0534";
                 result.Add(new Violation {
                     Rule = "R-GEN-MISSING", Class = alias ? "missed-alias-attribute" : "missing-generated-member", Severity = alias || abstract21 ? "question" : "medium", ClassId = c.Id,
@@ -428,10 +466,11 @@ namespace KenseiStand.Generator {
                     var e = contract.For(c);
                     if (e.Kind == ExpKind.Reports && !reportedBy.ContainsKey(c.Id)) {
                         result.Add(new Violation {
-                            Rule = "R-MISSING-KECS", Class = "missing-diagnostic", Severity = "question", ClassId = c.Id,
+                            Rule = "R-MISSING-KECS", Class = "missing-diagnostic", Severity = e.MissingIsDefect ? "medium" : "question", ClassId = c.Id,
                             Key = $"MISSINGKECS|{string.Join("/", e.Ids)}|{e.Shape}",
-                            Message = $"{c.Plain}: the contract asks for {string.Join("/", e.Ids)} ({e.Layout}), the generator reported nothing and the assembly built",
-                            Doc = e.Doc,
+                            Message = $"{c.Plain}: the contract asks for {string.Join("/", e.Ids)} ({e.Layout}), the generator reported nothing and the assembly built" +
+                                      (e.MissingIsDefect ? $"; the documented compile-time error is lost ({e.MissingWhy ?? "the filter throws when Init builds it"})" : ""),
+                            Doc = e.MissingIsDefect && e.MissingWhy == null ? DocKecs019 : e.Doc, Claim = e.MissingIsDefect ? e.Claim : null,
                         });
                     }
                     // KECS013 is a warning: the build goes through without it, so a missing one is the lost signal itself.
@@ -449,13 +488,32 @@ namespace KenseiStand.Generator {
             }
         }
 
-        private const string DocDiagnosticsTable = "docs/guides/source-generator.md, Diagnostics: all diagnostics are KECS errors";
+        private const string DocDiagnosticsTable = "docs/guides/source-generator.md, Diagnostics: all diagnostics are KECS errors (2.2.2: except the warning KECS013; 2.5.0: KECS001 to KECS012 and KECS017 to KECS019 are errors, KECS013 to KECS016 warnings)";
+
+        private const string DocKecs019 = "docs/guides/source-generator.md 2.5.0, What gets generated: 'A type in [Exc] that is also in [Inc] or [Any] is the error KECS019: the filter would throw when Init builds it.'";
+
+        private const string DocFieldWarnings = "docs/guides/source-generator.md 2.5.0, What gets generated: 'Only instance fields written in the class are injected. A static field is left alone (warning KECS014), and so is the backing field of an auto-property marked [field: Pool] (warning KECS015) [...] The same holds for [field: Pool] on a field-like event (warning KECS015) [...] with two kinds on one field the first in that order is applied and the other is reported (warning KECS016)'";
+
+        /// <summary>
+        /// The severity the documents give an id: errors up to KECS012, warnings KECS013 to KECS016, errors KECS017 to KECS019
+        /// ("All diagnostics are errors" up to 2.2.1, where no later id exists; 2.2.2 adds the warning KECS013, 2.5.0 the
+        /// warnings KECS014 to KECS016 and the errors KECS017 to KECS019). Null for an id the documents do not list.
+        /// </summary>
+        private static string DocumentedSeverity(string id) {
+            if (id == null || id.Length != 7 || !int.TryParse(id.Substring(4), out int n)) {
+                return null;
+            }
+            return n >= 1 && n <= 12 ? "Error" : n >= 13 && n <= 16 ? "Warning" : n >= 17 && n <= 19 ? "Error" : null;
+        }
 
         private const string DocKecs013 = "docs/guides/source-generator.md 2.2.2, Inheritance: 'an override of a generated Init without that call leaves the base fields null and skips the base OnInit, which is the warning KECS013'";
 
         private const string DocHook222 = "docs/guides/source-generator.md 2.2.2, A base with its own OnInit: 'The generated part then declares no partial void OnInit over it (that would hide the hook). Override the hook, and it runs once, after the derived fields are filled'";
 
-        /// <summary> "All diagnostics are errors." (2.1.0-2.2.1), "All diagnostics are errors, except the warning KECS013." (2.2.2). </summary>
+        /// <summary>
+        /// "All diagnostics are errors." (2.1.0-2.2.1), "All diagnostics are errors, except the warning KECS013." (2.2.2-2.4.0),
+        /// "KECS001 to KECS012 and KECS017 to KECS019 are errors. KECS013 to KECS016 are warnings" (2.5.0, a rewording of the second claim).
+        /// </summary>
         private const string ClaimDiagnostics = "diagnostics-are-errors|diagnostics-are-errors-222";
 
         /// <summary>
@@ -477,14 +535,25 @@ namespace KenseiStand.Generator {
                 }
                 return target != null && !Names(target.Plain) ? ("arg-base", $"the message does not name the generated base '{target.Plain}' whose Init never runs") : null;
             }
+            if (Contract.IsFieldWarning(d.Id)) {
+                if (!e.Warnings.Contains(d.Id)) {
+                    return null;
+                }
+                var subjects = Contract.FieldWarningSubjects(c, d.Id).ToList();
+                if (subjects.Count == 0 || subjects.Any(f => Names(f.Name))) {
+                    return null;
+                }
+                return ("arg-field", $"the message does not name the {(d.Id != "KECS015" ? "field" : subjects[0].Event ? "event" : "property")} '{subjects[0].Name.TrimStart('@')}'");
+            }
             if (e.Kind != ExpKind.Reports || !e.Ids.Contains(d.Id)) {
                 return null;
             }
-            var fields = c.Fields.Where(f => !f.Static).ToList();
+            var fields = c.Fields.Where(f => f.Injected).ToList();
             switch (d.Id) {
                 case "KECS001":
                 case "KECS002":
                 case "KECS012":
+                case "KECS018":
                     return Names(c.Plain) ? null : ("class", $"the message does not name the class '{c.Plain}'");
                 case "KECS006":
                     if (!Names(c.Plain)) {
@@ -537,6 +606,22 @@ namespace KenseiStand.Generator {
                     var f0 = bad[0];
                     string list = f0.Inc.Any(t => t.Contains("NotComponent")) ? "Inc" : f0.Exc.Any(t => t.Contains("NotComponent")) ? "Exc" : "Any";
                     return msg.Contains("[" + list + "]") ? null : ("arg-attribute", $"the message does not name [{list}], the attribute that lists the type");
+                }
+                case "KECS019": {
+                    var bad = fields.Where(Contract.ExcludesListed).ToList();
+                    if (bad.Count == 0) {
+                        return null;
+                    }
+                    if (!bad.Any(f => Names(f.Name))) {
+                        return ("arg-field", $"the message does not name the field '{bad[0].Name.TrimStart('@')}'");
+                    }
+                    var f0 = bad[0];
+                    var both = f0.Exc.Where(t => f0.Inc.Contains(t) || f0.Any.Contains(t)).ToList();
+                    if (!both.Any(t => msg.Contains(t.Replace("global::", "")))) {
+                        return ("arg-type", $"the message does not name the type in both lists ({both[0].Replace("global::", "")})");
+                    }
+                    string list = f0.Inc.Any(both.Contains) ? "Inc" : "Any";
+                    return msg.Contains("[" + list + "]") && msg.Contains("[Exc]") ? null : ("arg-attribute", $"the message does not name [{list}] and [Exc], the attributes that list the type");
                 }
                 case "KECS009": {
                     var bad = fields.Where(f => f.Readonly).ToList();
@@ -605,6 +690,10 @@ namespace KenseiStand.Generator {
             if (text.Contains("invalid character")) {
                 return "invalid-hint-char";
             }
+            if (text.Contains("TypedConstant is not an array")) {
+                // [Inc(typeof(X))] with a type the compilation cannot resolve when the generator runs (Mk.Late0).
+                return "unresolved-type";
+            }
             if (text.Contains("must be unique")) {
                 var hints = p.ActiveClasses(unit?.Asm ?? Asm.Main).Where(c => c.IsGenerated).Select(c => Renderer.HintOf(p, c)).ToList();
                 bool exact = hints.GroupBy(h => h, StringComparer.Ordinal).Any(g => g.Count() > 1);
@@ -619,8 +708,9 @@ namespace KenseiStand.Generator {
 
         // A KECS error that leaves the class without its generated Init (all but KECS012, after which the
         // class is still emitted).
+        // The field warnings of 2.5.0 leave the class as it is too.
         private static bool HardReported(Dictionary<string, List<Diag>> reportedBy, string id) =>
-            reportedBy.TryGetValue(id, out var list) && list.Any(d => d.Id.StartsWith("KECS") && d.Id != "KECS012");
+            reportedBy.TryGetValue(id, out var list) && list.Any(d => d.Id.StartsWith("KECS") && d.Id != "KECS012" && !Contract.IsFieldWarning(d.Id));
 
         /// <summary> Whether an identifier of the class, its namespace, containers, type parameters or fields is a keyword written with '@'. </summary>
         public static bool KeywordInvolved(ProgramModel p, ClassModel c) {
@@ -678,14 +768,14 @@ namespace KenseiStand.Generator {
             var events = run.Events;
             bool Executed(ClassModel c) {
                 if (c.IsGenerated) {
-                    bool anySet = c.Fields.Where(f => !f.Static).Any(f => !run.NullAfter.Contains(c.Id + "." + f.Name.TrimStart('@')));
+                    bool anySet = c.Fields.Where(f => f.Injected).Any(f => !run.NullAfter.Contains(c.Id + "." + f.Name.TrimStart('@')));
                     return anySet || events.Any(e => e.Tag == "OnInit:" + c.Id);
                 }
                 return events.Any(e => IsInitTag(e.Tag, c.Id));
             }
             bool Relevant(ClassModel c) => c.IsGenerated || Contract.IsExactInitMethod(c.Init);
             var unitOf = new Func<ClassModel, UnitResult>(c => c.Asm == Asm.Lib ? obs.Lib : obs.Main);
-            bool reported(ClassModel c) => unitOf(c)?.GeneratorDiagnostics.Any(d => d.ClassId == c.Id && d.Id.StartsWith("KECS")) == true;
+            bool reported(ClassModel c) => unitOf(c)?.GeneratorDiagnostics.Any(d => d.ClassId == c.Id && d.Id.StartsWith("KECS") && !Contract.IsFieldWarning(d.Id)) == true;
 
             // 1. The chain from the runner's call upward: the first class that should run but did not.
             ClassModel breaker = null;
@@ -750,7 +840,10 @@ namespace KenseiStand.Generator {
                     // the stand reproduces on purpose): the generator could have warned, nothing more.
                     var between = chain.SkipWhile(c => c.Id != breaker.Id).Skip(1).TakeWhile(c => c.Id != missing.Id).ToList();
                     var diverted = between.FirstOrDefault(c => Contract.IsCaptureOverload(c.Init) && events.Any(ev => ev.Tag == "InitO:" + c.Id));
-                    if (diverted != null && e.Kind != ExpKind.Reports) {
+                    if (diverted != null && e.Kind != ExpKind.Reports && missing.Init == InitKind.PublicAbstract && nulls.Count == 0) {
+                        // An abstract Init has no body that could have run, and nothing stays null: the program's
+                        // base.Init is a call of the overload, which loses nothing. Not even a question.
+                    } else if (diverted != null && e.Kind != ExpKind.Reports) {
                         result.Add(new Violation {
                             Rule = "R-FIELDS-NULL", Class = "silent-non-injection", Severity = "question", ClassId = breaker.Id,
                             Key = $"NULLQ|diverted|{e.Shape}",
@@ -794,7 +887,7 @@ namespace KenseiStand.Generator {
 
             // 2. A generated Init that ran must fill every field of its class and call OnInit once.
             foreach (var c in chain.Where(c => c.IsGenerated && Executed(c))) {
-                var own = c.Fields.Where(f => !f.Static).Select(f => c.Id + "." + f.Name.TrimStart('@')).ToList();
+                var own = c.Fields.Where(f => f.Injected).Select(f => c.Id + "." + f.Name.TrimStart('@')).ToList();
                 var dropped = own.Where(run.NullAfter.Contains).ToList();
                 if (dropped.Count > 0) {
                     result.Add(new Violation {
@@ -890,7 +983,7 @@ namespace KenseiStand.Generator {
                 if (ev == null) {
                     continue;
                 }
-                var own = c.Fields.Where(f => !f.Static).Select(f => c.Id + "." + f.Name.TrimStart('@')).ToList();
+                var own = c.Fields.Where(f => f.Injected).Select(f => c.Id + "." + f.Name.TrimStart('@')).ToList();
                 if (contract.FieldsBeforeBase) {
                     var stillNull = own.Where(ev.NullFields.Contains).ToList();
                     if (stillNull.Count > 0) {
@@ -916,7 +1009,7 @@ namespace KenseiStand.Generator {
             if (contract.HookSupported) {
                 foreach (var c in chain.Where(c => c.IsGenerated && c.Hook == HookKind.Override && Executed(c))) {
                     var hits = events.Where(x => x.Tag == "HookOv:" + c.Id).ToList();
-                    var own = c.Fields.Where(f => !f.Static).Select(f => c.Id + "." + f.Name.TrimStart('@')).ToList();
+                    var own = c.Fields.Where(f => f.Injected).Select(f => c.Id + "." + f.Name.TrimStart('@')).ToList();
                     if (hits.Count != 1) {
                         result.Add(new Violation {
                             Rule = "R-HOOK-ONCE", Class = "init-count", Severity = "high", ClassId = c.Id, Key = "HOOK-RUNS|" + (hits.Count == 0 ? "never" : "twice") + "|" + contract.For(c).Shape,

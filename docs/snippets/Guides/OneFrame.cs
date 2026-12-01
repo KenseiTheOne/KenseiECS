@@ -79,7 +79,8 @@ namespace Docs.Snippets.OneFrame {
     class BufferRegistration {
         void Register(SystemsRunner systems) {
             // #region register-buffer
-            systems.OneFrame<EventBuffer<Hit>>();            // lists are pooled and reused
+            // Required: nothing else removes the buffers. Their lists are pooled and reused.
+            systems.OneFrame<EventBuffer<Hit>>();
             // #endregion register-buffer
         }
 

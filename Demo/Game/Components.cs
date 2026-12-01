@@ -46,10 +46,17 @@ namespace KenseiECS.Demo {
         public int Choice0, Choice1, Choice2;
         public float SpawnAccumulator;
         public float NextSwarm;
-        public int SwarmLeft, SwarmTotal;
-        public float SwarmCenter, SwarmArc;
         public float NextElite;
         public int PeakEnemies;
+    }
+
+    /// <summary>
+    /// A swarm being laid down, on the game entity: WaveSpawnSystem adds it when a swarm starts
+    /// and removes it once the last enemy of the wall is placed, so the swarm loop runs only then.
+    /// </summary>
+    public struct Swarm : IComponent {
+        public int Left, Total;
+        public float Center, Arc;
     }
 
     /// <summary> Movement input for this frame, written by the host before the sim runs. </summary>
@@ -68,6 +75,12 @@ namespace KenseiECS.Demo {
         public float DamageMul;
         public float CooldownMul;
     }
+
+    /// <summary>
+    /// Tag: the player's HP reached zero. Added by ContactDamageSystem; LevelUpSystem's offer
+    /// filter excludes it, so a death and a level-up in the same frame end the run.
+    /// </summary>
+    public struct Dead : IComponent { }
 
     /// <summary> How many times each upgrade was taken (indexed by upgrade id). </summary>
     public struct UpgradeLevels : IComponent {
@@ -201,8 +214,8 @@ namespace KenseiECS.Demo {
     public struct Particle : IComponent { }
 
     // =====================================================================
-    // Events. All three are OneFrame: the sim runner removes them after its
-    // last system, so each lives exactly one frame.
+    // Events. All three are OneFrame: the gameplay group (the runner inside the sim
+    // phase) removes them after its last system, so each lives exactly one frame.
     // =====================================================================
 
     /// <summary> One hit on an enemy. Several per frame are collected in EventBuffer&lt;Hit&gt;. </summary>

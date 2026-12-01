@@ -8,6 +8,8 @@ namespace KenseiStand.Generator {
     public sealed class SourceFile {
         public string Path;
         public string Text;
+        /// <summary> Joins the compilation only after the generator ran (ProgramModel.LateTypes). </summary>
+        public bool Late;
     }
 
     /// <summary>
@@ -97,6 +99,18 @@ namespace KenseiStand.Generator {
                     AppendReproMain(sb, p);
                 }
                 result.Add(new SourceFile { Path = $"{asm}{file}.cs", Text = sb.ToString() });
+            }
+            var late = p.LateTypes(asm);
+            if (late.Count > 0) {
+                var sb = new StringBuilder();
+                sb.AppendLine($"// Stand program '{p.Title}', {asm} late file: added to the compilation AFTER the generator ran, like the output of");
+                sb.AppendLine("// another source generator. The KenseiECS generator sees these types unresolved; the compiler finds them.");
+                sb.AppendLine("namespace StandLate {");
+                foreach (var t in late) {
+                    sb.AppendLine($"    public struct {t} : global::KenseiECS.IComponent {{ }}");
+                }
+                sb.AppendLine("}");
+                result.Add(new SourceFile { Path = $"{asm}Late.cs", Text = sb.ToString(), Late = true });
             }
             return result;
         }
@@ -197,6 +211,9 @@ namespace KenseiStand.Generator {
             sb.AppendLine("        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;");
             sb.AppendLine("        for (var t = self.GetType(); t != null && t != typeof(object); t = t.BaseType) {");
             sb.AppendLine("            foreach (var f in t.GetFields(flags)) {");
+            sb.AppendLine("                if (f.Name.StartsWith(\"<\") || t.GetEvent(f.Name, flags) != null) {");
+            sb.AppendLine("                    continue; // the backing field of an auto-property or a field-like event: [field: Pool] is not injected");
+            sb.AppendLine("                }");
             sb.AppendLine("                foreach (var a in f.CustomAttributes) {");
             sb.AppendLine("                    if (a.AttributeType.Namespace == \"KenseiECS\" && a.AttributeType.Name is \"IncAttribute\" or \"ExcAttribute\" or \"AnyAttribute\" or \"PoolAttribute\" or \"GroupAttribute\" or \"SharedAttribute\") {");
             sb.AppendLine("                        if (f.GetValue(self) == null) {");
@@ -217,7 +234,7 @@ namespace KenseiStand.Generator {
             sb.AppendLine("        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;");
             sb.AppendLine("        for (var t = self.GetType(); t != null && t != typeof(object); t = t.BaseType) {");
             sb.AppendLine("            foreach (var f in t.GetFields(flags)) {");
-            sb.AppendLine("                object value = f.GetValue(self);");
+            sb.AppendLine("                object value = f.Name.StartsWith(\"<\") ? null : f.GetValue(self);");
             sb.AppendLine("                if (value == null) {");
             sb.AppendLine("                    continue;");
             sb.AppendLine("                }");
@@ -299,7 +316,7 @@ namespace KenseiStand.Generator {
         public static List<string> SharedRegistrations(ProgramModel p) {
             var lines = new List<string>();
             var done = new HashSet<string>();
-            foreach (var f in p.Classes.SelectMany(c => c.Fields).Where(f => f.Kind == FieldKind.Shared && f.WrongType == null && !f.Static)) {
+            foreach (var f in p.Classes.SelectMany(c => c.Fields).Where(f => f.Kind == FieldKind.Shared && f.WrongType == null && f.Injected)) {
                 string typeName = f.Type.TrimEnd('?');
                 if (!done.Add(typeName + (f.Key == null ? "|<null>" : "|=" + f.Key))) {
                     continue;
@@ -604,6 +621,21 @@ namespace KenseiStand.Generator {
                     type = ctx.T(f.Type) + (f.Nullable && !f.Type.EndsWith("?") ? "?" : "");
                     break;
             }
+            if (f.Also is FieldKind also) {
+                // A second kind of injection attribute; the field type stays the one of f.Kind, which comes first.
+                items.Add(Attr(also.ToString(), f.Spelling));
+            }
+            if (f.WrongType != null) {
+                type = ctx.T(f.WrongType);
+            }
+            if (f.Property) {
+                // An auto-property with the attributes on its backing field.
+                return $"[field: {string.Join(", ", items)}] {f.Access} {type} {f.Name} {{ get; set; }}";
+            }
+            if (f.Event) {
+                // A field-like event with the attributes on its backing field; the event type is a delegate, never injected.
+                return $"[field: {string.Join(", ", items)}] {f.Access} event System.Action {f.Name};";
+            }
             string attrs;
             if (f.Foreign == "list") {
                 attrs = "[" + string.Join(", ", new[] { ForeignAttribute }.Concat(items)) + "]";
@@ -612,9 +644,6 @@ namespace KenseiStand.Generator {
                 if (f.Foreign == "before") {
                     attrs = "[" + ForeignAttribute + "] " + attrs;
                 }
-            }
-            if (f.WrongType != null) {
-                type = ctx.T(f.WrongType);
             }
             string mods = f.Access + (f.Static ? " static" : "") + (f.Readonly ? " readonly" : "");
             return $"{attrs} {mods} {type} {f.Name};";

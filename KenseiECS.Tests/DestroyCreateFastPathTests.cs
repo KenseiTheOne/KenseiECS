@@ -449,10 +449,10 @@ namespace KenseiECS.Tests {
         // ---- A new entity relies on its free slot's zero count
 
         // The listener adds a component to the dying entity (the count is 1 again) and throws: the
-        // interrupted destroy zeroes the count when it releases the slot, and the next entity there
-        // starts from it.
+        // interrupted destroy zeroes the count when it releases the slot. The slot keeps orphans, so it
+        // is not reused until Clear (2.4.0 reused it); the next entity starts from a count of 1.
         [Test]
-        public void Create_InSlotOfDestroyThatThrew_CountIsOne() {
+        public void Create_AfterDestroyThatThrew_CountIsOne_AndTheOrphanSlotIsNotReused() {
             var world = new World();
             var a = new Log<WA>();
             world.Pool<WA>().AddListener(a);
@@ -467,9 +467,9 @@ namespace KenseiECS.Tests {
 
             var reused = world.CreateEntity(new WC());
 
-            Assert.That(reused.Index, Is.EqualTo(e.Index), "test setup: the slot is reused");
+            Assert.That(reused.Index, Is.Not.EqualTo(e.Index), "the slot with orphans is not handed out");
             Assert.That(world.GetComponentCount(reused), Is.EqualTo(1));
-            Assert.That(world.Has<WB>(reused), Is.False, "the released slot's mask is zero");
+            Assert.That(world.Has<WB>(reused), Is.False);
             world.Remove<WC>(reused);
             Assert.That(world.IsAlive(reused), Is.False, "the count reached 0 on the last removal");
         }
@@ -665,12 +665,13 @@ namespace KenseiECS.Tests {
                 .GetValue(world);
         }
 
-        // A listener throws inside DestroyEntity: WA and WB stay orphaned in their pools (documented). The
-        // next entity takes the slot, and removing the WB orphan lowers its count to 0 although it has a
-        // component: it is auto-destroyed, and the drain must still find that component (the count no
-        // longer bounds the bits), in a low word and in a high one. Nothing passes to the entity after it.
+        // A listener throws inside DestroyEntity: WA and WB stay orphaned in their pools (documented). Up to
+        // 2.4.0 the next entity took the slot, and removing the WB orphan lowered its count to 0 although
+        // it had a component (the drain then had to read every word). The slot is no longer handed out
+        // until Clear, so no entity meets the orphans: removing one touches no entity's count, and the
+        // entities created meanwhile live and die in other slots, in a low word and in a high one.
         [Test]
-        public void Destroy_AfterOrphanLoweredTheCount_StillRemovesEveryComponent([Values] bool highWord) {
+        public void Destroy_Interrupted_TheOrphanSlotIsNotReused_UntilClear([Values] bool highWord) {
             var world = new World();
             var thrower = new ThrowOnce<WA>();
             world.Pool<WA>().AddListener(thrower);
@@ -682,30 +683,25 @@ namespace KenseiECS.Tests {
 
             thrower.Armed = true;
             Assert.That(() => world.DestroyEntity(e1), Throws.InvalidOperationException);
-            Assert.That(world.Pool<WB>().Has(e1.Index), Is.True, "test setup: WB is not orphaned");
+            Assert.That(world.Pool<WB>().Has(e1.Index), Is.True, "test setup: WB is orphaned");
             Assert.That(Orphans(world), Is.True, "the released slot had bits set");
 
             var e2 = highWord ? world.CreateEntity(new WD { V = 4 }) : world.CreateEntity(new WC { V = 3 });
-            Assert.That(e2.Index, Is.EqualTo(e1.Index), "test setup: the slot is reused");
-            world.Pool<WB>().Remove(e2.Index);
+            Assert.That(e2.Index, Is.Not.EqualTo(e1.Index), "the slot with orphans is not handed out");
+            world.Pool<WB>().Remove(e1.Index);
+            Assert.That(world.IsAlive(e2), Is.True, "removing the orphan touches no entity");
+            Assert.That(world.GetComponentCount(e2), Is.EqualTo(1));
 
-            Assert.That(world.IsAlive(e2), Is.False, "the orphan's removal took the count to 0");
-            Assert.That(world.Pool<WC>().Has(e2.Index), Is.False);
-            Assert.That(world.Pool<WD>().Has(e2.Index), Is.False);
+            world.DestroyEntity(e2);
+            Assert.That(world.Pool<WC>().Has(e2.Index) || world.Pool<WD>().Has(e2.Index), Is.False);
             Assert.That(cFilter.Count + dFilter.Count, Is.EqualTo(0));
-            for (int w = 0; w < world._componentMasks.Length; w++) {
-                Assert.That(world._componentMasks[w][e2.Index], Is.EqualTo(0UL), "mask word " + w);
-            }
-
             var e3 = world.CreateEntity(new WB { V = 5 });
-            Assert.That(e3.Index, Is.EqualTo(e1.Index), "test setup: the slot is reused again");
-            Assert.That(world.Has<WC>(e3) || world.Has<WD>(e3), Is.False, "e3 inherited a component of e2");
+            Assert.That(e3.Index, Is.EqualTo(e2.Index), "a slot without orphans is reused as usual");
             Assert.That(world.GetComponentCount(e3), Is.EqualTo(1));
-            world.DestroyEntity(e3);
-            Assert.That(world.Pool<WB>().Has(e1.Index), Is.False);
 
             world.Clear();
             Assert.That(Orphans(world), Is.False, "Clear empties the pools");
+            Assert.That(world.CreateEntity(new WB()).Index, Is.EqualTo(0), "after Clear every slot is free again");
             WorldInvariants.AssertConsistent(world, "after Clear");
         }
 

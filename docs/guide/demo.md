@@ -58,13 +58,13 @@ The game is 22 systems in two named phases of a [`SystemsRunner`](../concepts/ru
 
 ### Simulation phase (`sim`)
 
-Runs only while the game is playing; a level-up or game over pauses it.
+Runs only while the game is playing. The systems sit in one inline group, `gameplay`; a level-up or game over pauses the run by switching that group off with `SetActive`, so the runner skips it and no system checks the game status.
 
 | System | What it does | KenseiECS feature |
 |---|---|---|
 | `clock` | Advances game time | The smallest possible system: a hand-written `IRunSystem` with no `Init`, a [singleton](../guides/singletons.md) read by `ref` |
 | `player-move` | Applies input to the player | [Generated `Init`](../guides/source-generator.md) (`[Inc]` and `[Pool]` fields), `GetSingleton<PlayerInput>` |
-| `spawner` | Ramping waves, walls of fast enemies, elites | `World.CreateEntity` + `Add` outside iteration, a [`[Shared]`](../concepts/systems.md#shareddata) config, a tag component (`Heavy`) |
+| `spawner` | Ramping waves, walls of fast enemies, elites | `World.CreateEntity` + `Add` outside iteration, a [`[Shared]`](../concepts/systems.md#shareddata) config, a tag component (`Heavy`); a `Swarm` component whose filter runs the swarm loop only while a wall is being laid down |
 | `grid` | Rebuilds the spatial grid around the player; enemies left far behind reappear ahead | [SharedData](../concepts/systems.md#shareddata) holding a mutable service object; filter plus direct pool reads and writes, zero allocations |
 | `steer` | Chase plus soft separation from neighbours | Reaching components by entity index through [pools](../concepts/components.md#access): sparse-set O(1) `Get` |
 | `integrate` | Moves everything that has a velocity | An owning [`Group<Position, Velocity>`](../guides/groups.md): the hot loop walks two aligned spans with no lookups |
@@ -72,17 +72,17 @@ Runs only while the game is playing; a level-up or game over pauses it.
 | `bolt-hit` | Bolts hit enemies | `EventBuffer<Hit>` + `world.AddEvent` ([several events per entity per frame](../guides/one-frame.md#several-events-per-entity-per-frame)); destroying the current entity inside `foreach` |
 | `blades` | Orbiting blades | A [filter](../concepts/filters.md) that starts matching the moment the upgrade adds `BladeWeapon` |
 | `nova` | Expanding ring that hits everything it crosses | Two filters in one system; an entity created through a `CommandBuffer` and destroyed in place |
-| `contact` | Contact damage, invulnerability frames | Singletons written by `ref`; a `Hit` event used purely as a knockback carrier |
+| `contact` | Contact damage, invulnerability frames | Singletons written by `ref`; a `Hit` event used purely as a knockback carrier; a `Dead` tag on the player when HP runs out |
 | `knockback` | Pushes light enemies back | An [`[Exc(Heavy)]` filter](../concepts/filters.md#building-a-filter); a second consumer of the same `Hit` events |
 | `damage` | Applies hits, marks the dead | Consuming a [OneFrame](../guides/one-frame.md) `EventBuffer<Hit>`; adding the OneFrame `Died` to the entity being iterated |
 | `loot` | Drops gems and sparks, removes the enemy | `CommandBuffer` playback after the iteration; past the gem cap, XP is folded into existing gems through `RawData` |
 | `magnet` | Pulls gems to the player; gems left far behind are moved ahead | `[Exc(Magnetized)]`; adding `Velocity` moves a gem into the owning group; [event entities](../guides/one-frame.md#event-entities) for `XpGained` |
-| `level-up` | Collects XP, pauses and offers upgrades | Event entities destroyed by the OneFrame cleanup at the end of the phase |
+| `level-up` | Collects XP, pauses and offers upgrades | Event entities destroyed by the OneFrame cleanup at the end of the `gameplay` group's run; an `[Exc(Dead)]` filter in place of a status check |
 | `lifetime` | Expires bolts and particles | Destroying the current entity during reverse iteration — see the [iteration contract](../concepts/filters.md#iteration-contract) |
 
 ### Render phase (`render`)
 
-A second named runner that fills the sprite buffer the page draws. It keeps running while `sim` is paused, so the level-up screen still shows the frozen horde. Everything outside the camera is culled.
+A second named runner that fills the sprite buffer the page draws. It keeps running while the `gameplay` group of `sim` is switched off, so the level-up screen still shows the frozen horde. Everything outside the camera is culled.
 
 | System | KenseiECS feature |
 |---|---|
@@ -106,7 +106,7 @@ A second named runner that fills the sprite buffer the page draws. It keeps runn
 - **Built with `KENSEI_DEBUG`.** The deployed build defines [`KENSEI_DEBUG`](../guides/debug-mode.md), so the per-system timings in the inspector are real (`SystemInfo.LastRunMs` / `PeakRunMs`) and stale-handle misuse would throw. A release build is somewhat faster.
 - **Interpreted, single-threaded.** The browser build runs on the .NET WebAssembly interpreter (no AOT, no `wasm-tools` workload) — tens of times slower than desktop .NET, where a 10,000-enemy frame takes about 0.5 ms. `Environment.ProcessorCount` is 1 in the browser, so a [`ParallelRunner`](../guides/threading.md#parallelrunner) would have no workers and run its jobs inline; the game does not use one.
 - **No garbage in steady state.** After warm-up a frame allocates nothing; allocations happen only when a pool, filter or buffer doubles its capacity.
-- **Small.** The published site is about 4.5 MB (about 1.8 MB gzipped on the wire): the runtime, a trimmed BCL and the game, with no globalization data. KenseiECS and the game assembly are kept untrimmed (`TrimmerRootAssembly`), because component-interface dispatch uses reflection the trimmer cannot see.
+- **Small.** The published site is about 4.5 MB (about 1.8 MB gzipped on the wire): the runtime, a trimmed BCL and the game, with no globalization data. KenseiECS and the game assembly are kept untrimmed (`TrimmerRootAssembly`); only the BCL is trimmed.
 
 <style>
 .horde-demo {

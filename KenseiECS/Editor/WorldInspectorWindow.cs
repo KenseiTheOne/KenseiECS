@@ -13,15 +13,41 @@ namespace KenseiECS.Editor {
     ///   Pools    — every component pool with its counts, capacities and memory.
     ///
     /// Open via menu: KenseiECS → World Inspector
-    /// Auto-discovers any MonoBehaviour implementing IEcsWorldProvider.
+    /// Lists every live world (see EcsWorldPicker): those of MonoBehaviours implementing
+    /// IEcsWorldProvider first, then worlds created in code. In play mode it binds the first one
+    /// when none is picked; the dropdown in the toolbar switches between them. A world left alive
+    /// by a previous play session is listed last and is never bound automatically.
     /// </summary>
     public class WorldInspectorWindow : EditorWindow {
-        internal static World TargetWorld;
+        // Held weakly, like every world the windows list: inspecting a world does not keep it alive.
+        // OnGUI holds it for the length of one call (see _guiWorld).
+        private static WeakReference<World> _targetWorld;
+
+        internal static World TargetWorld {
+            get { return _targetWorld != null && _targetWorld.TryGetTarget(out var world) ? world : null; }
+            set {
+                if (value == null) {
+                    _targetWorld = null;
+                } else if (value != TargetWorld) {
+                    _targetWorld = new WeakReference<World>(value);
+                }
+            }
+        }
 
         private const int EntitiesPerPage = 100;
         private const float NumberWidth = 70f;
         private const float SizeWidth = 70f;
         private const float MemoryWidth = 90f;
+        // The Pools table: its number columns at full width, their sum, the least they shrink to
+        // (the "Sparse cap" header and "managed" still fit), and what margins and the scrollbar take.
+        private const float PoolCountWidth = 60f;
+        private const float PoolSparseWidth = 76f;
+        private const float PoolDenseWidth = 74f;
+        private const float PoolsNumbersWidth = PoolCountWidth + PoolSparseWidth + PoolDenseWidth + SizeWidth + MemoryWidth;
+        private const float MinPoolsScale = 0.86f;
+        private const float PoolsRowPadding = 44f;
+        // What the toolbar style and the control margins take from a row.
+        private const float ToolbarPadding = 12f;
 
         private static readonly string[] Tabs = { "Entities", "Filters", "Pools" };
         private static readonly Comparison<ComponentPoolBase> ByAllocatedBytesDescending =
@@ -43,6 +69,8 @@ namespace KenseiECS.Editor {
         private bool _hasNextPage;
         private double _lastRepaintTime;
         private double _lastAutoBindTime;
+        // The inspected world for the length of one OnGUI: the collector cannot take it mid-draw.
+        private World _guiWorld;
 
         private static GUIStyle NumberStyle {
             get {
@@ -110,31 +138,42 @@ namespace KenseiECS.Editor {
             return world != null && !world.IsDestroyed;
         }
 
+        // The first live world: a provider's, else the oldest created in code. A provider that still
+        // hands out a world it has destroyed is skipped, so the live world of another one is found.
         internal static void TryAutoBindWorld() {
-#if UNITY_2023_1_OR_NEWER
-            var behaviours = UnityEngine.Object.FindObjectsByType<MonoBehaviour>(FindObjectsSortMode.None);
-#else
-            var behaviours = UnityEngine.Object.FindObjectsOfType<MonoBehaviour>();
-#endif
-            // A provider may still hand out a world it has destroyed. Binding it, the window drops
-            // it on the next update and can find it first again on every later bind, so the live
-            // world of another provider would never be shown.
-            foreach (var mb in behaviours) {
-                if (mb is IEcsWorldProvider provider && IsWorldValid(provider.World)) {
-                    TargetWorld = provider.World;
-                    return;
-                }
+            var world = EcsWorldPicker.FirstWorld();
+            if (world != null) {
+                TargetWorld = world;
             }
         }
 
         private void OnGUI() {
+            _guiWorld = TargetWorld;
+            try {
+                DrawWindow();
+            } finally {
+                GC.KeepAlive(_guiWorld);
+                _guiWorld = null;
+            }
+        }
+
+        private void DrawWindow() {
             if (!IsWorldValid(TargetWorld)) {
                 TargetWorld = null;
+                // Outside play mode nothing is bound automatically, but a world created in code
+                // (an editor tool, an Edit Mode test) can still be picked.
+                if (EcsWorldPicker.HasWorlds()) {
+                    DrawWorldPicker();
+                }
                 EditorGUILayout.HelpBox(
-                    "No World found.\nAdd a MonoBehaviour implementing IEcsWorldProvider to your scene.",
+                    IsWorldValid(TargetWorld) || EcsWorldPicker.HasWorlds()
+                        ? "Pick a world in the dropdown above."
+                        : "No World found.\nCreate one (an EcsBootstrap in the scene, or new World() in code); worlds of MonoBehaviours implementing IEcsWorldProvider are listed first.",
                     MessageType.Info);
                 return;
             }
+
+            DrawWorldPicker();
 
             _tab = GUILayout.Toolbar(_tab, Tabs);
 
@@ -149,6 +188,20 @@ namespace KenseiECS.Editor {
                     DrawPoolsTab();
                     break;
             }
+        }
+
+        private void DrawWorldPicker() {
+            EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
+            var picked = EcsWorldPicker.WorldPopup(TargetWorld, position.width - ToolbarPadding);
+            if (picked != TargetWorld) {
+                TargetWorld = picked;
+                _guiWorld = picked;
+                // Entity indices and pages of one world mean nothing in another.
+                _expandedEntities.Clear();
+                _currentPage = 0;
+            }
+            GUILayout.FlexibleSpace();
+            EditorGUILayout.EndHorizontal();
         }
 
         // =================================================================
@@ -179,8 +232,9 @@ namespace KenseiECS.Editor {
 
             GUILayout.FlexibleSpace();
 
+            // The search field gives way first in a narrow window, so that Clear stays in it.
             string newSearch = EditorGUILayout.TextField(
-                _searchFilter, EditorStyles.toolbarSearchField, GUILayout.Width(200));
+                _searchFilter, EditorStyles.toolbarSearchField, GUILayout.MinWidth(60), GUILayout.MaxWidth(200));
             if (newSearch != _searchFilter) {
                 _searchFilter = newSearch;
                 _currentPage = 0;
@@ -354,7 +408,7 @@ namespace KenseiECS.Editor {
             EditorGUILayout.EndHorizontal();
 
             EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
-            GUILayout.Label("Filter", EditorStyles.miniLabel, GUILayout.ExpandWidth(true));
+            GUILayout.Label("Filter", EditorStyles.miniLabel, GUILayout.MinWidth(NameMinWidth), GUILayout.ExpandWidth(true));
             GUILayout.Label("Count", NumberStyle, GUILayout.Width(NumberWidth));
             GUILayout.Label("Dense cap", NumberStyle, GUILayout.Width(NumberWidth));
             GUILayout.Label("Memory", NumberStyle, GUILayout.Width(MemoryWidth));
@@ -369,7 +423,7 @@ namespace KenseiECS.Editor {
                 totalBytes += bytes;
 
                 EditorGUILayout.BeginHorizontal();
-                GUILayout.Label(EditorTypeNames.OfFilter(filter), EditorStyles.label, GUILayout.ExpandWidth(true));
+                NameLabel(EditorTypeNames.OfFilter(filter));
                 GUILayout.Label(filter.Count.ToString(), NumberStyle, GUILayout.Width(NumberWidth));
                 GUILayout.Label(filter.DenseCapacity.ToString(), NumberStyle, GUILayout.Width(NumberWidth));
                 GUILayout.Label(FormatBytes(bytes), NumberStyle, GUILayout.Width(MemoryWidth));
@@ -403,12 +457,20 @@ namespace KenseiECS.Editor {
             EditorGUILayout.EndHorizontal();
 
             EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
-            GUILayout.Label("Component", EditorStyles.miniLabel, GUILayout.ExpandWidth(true));
-            GUILayout.Label("Count", NumberStyle, GUILayout.Width(NumberWidth));
-            GUILayout.Label("Sparse cap", NumberStyle, GUILayout.Width(NumberWidth));
-            GUILayout.Label("Dense cap", NumberStyle, GUILayout.Width(NumberWidth));
-            GUILayout.Label("Size", NumberStyle, GUILayout.Width(SizeWidth));
-            GUILayout.Label("Memory", NumberStyle, GUILayout.Width(MemoryWidth));
+            GUILayout.Label("Component", EditorStyles.miniLabel, GUILayout.MinWidth(NameMinWidth), GUILayout.ExpandWidth(true));
+            // Five number columns do not fit a narrow window at their full width: they shrink
+            // together, down to what their headers need, before anything is pushed out of it.
+            float scale = Mathf.Clamp((position.width - NameMinWidth - PoolsRowPadding) / PoolsNumbersWidth, MinPoolsScale, 1f);
+            float countWidth = Mathf.Floor(PoolCountWidth * scale);
+            float sparseWidth = Mathf.Floor(PoolSparseWidth * scale);
+            float denseWidth = Mathf.Floor(PoolDenseWidth * scale);
+            float sizeWidth = Mathf.Floor(SizeWidth * scale);
+            float memoryWidth = Mathf.Floor(MemoryWidth * scale);
+            GUILayout.Label("Count", NumberStyle, GUILayout.Width(countWidth));
+            GUILayout.Label("Sparse cap", NumberStyle, GUILayout.Width(sparseWidth));
+            GUILayout.Label("Dense cap", NumberStyle, GUILayout.Width(denseWidth));
+            GUILayout.Label("Size", NumberStyle, GUILayout.Width(sizeWidth));
+            GUILayout.Label("Memory", NumberStyle, GUILayout.Width(memoryWidth));
             EditorGUILayout.EndHorizontal();
 
             long poolBytes = 0;
@@ -420,12 +482,12 @@ namespace KenseiECS.Editor {
                 poolBytes += bytes;
 
                 EditorGUILayout.BeginHorizontal();
-                GUILayout.Label(EditorTypeNames.Of(pool.ComponentType), EditorStyles.label, GUILayout.ExpandWidth(true));
-                GUILayout.Label(pool.Count.ToString(), NumberStyle, GUILayout.Width(NumberWidth));
-                GUILayout.Label(pool.SparseCapacity.ToString(), NumberStyle, GUILayout.Width(NumberWidth));
-                GUILayout.Label(pool.DenseCapacity.ToString(), NumberStyle, GUILayout.Width(NumberWidth));
-                GUILayout.Label(pool.ComponentSize == 0 ? "managed" : $"{pool.ComponentSize} B", NumberStyle, GUILayout.Width(SizeWidth));
-                GUILayout.Label(FormatBytes(bytes), NumberStyle, GUILayout.Width(MemoryWidth));
+                NameLabel(EditorTypeNames.Of(pool.ComponentType));
+                GUILayout.Label(pool.Count.ToString(), NumberStyle, GUILayout.Width(countWidth));
+                GUILayout.Label(pool.SparseCapacity.ToString(), NumberStyle, GUILayout.Width(sparseWidth));
+                GUILayout.Label(pool.DenseCapacity.ToString(), NumberStyle, GUILayout.Width(denseWidth));
+                GUILayout.Label(pool.ComponentSize == 0 ? "managed" : $"{pool.ComponentSize} B", NumberStyle, GUILayout.Width(sizeWidth));
+                GUILayout.Label(FormatBytes(bytes), NumberStyle, GUILayout.Width(memoryWidth));
                 EditorGUILayout.EndHorizontal();
             }
 
@@ -440,6 +502,18 @@ namespace KenseiECS.Editor {
             }
 
             DrawTotalLine($"Pools {FormatBytes(poolBytes)} + filters {FormatBytes(filterBytes)} = {FormatBytes(poolBytes + filterBytes)}");
+        }
+
+        // The name column of the Filters and Pools tables. It takes the room the number columns
+        // leave: in a narrow window a long name is cut (its tooltip has all of it) instead of
+        // pushing the numbers out of the window.
+        private const float NameMinWidth = 60f;
+        private static readonly GUIContent NameContent = new GUIContent();
+
+        private static void NameLabel(string name) {
+            NameContent.text = name;
+            NameContent.tooltip = name;
+            GUILayout.Label(NameContent, EditorStyles.label, GUILayout.MinWidth(NameMinWidth), GUILayout.ExpandWidth(true));
         }
 
         private static void DrawTotalLine(string text) {

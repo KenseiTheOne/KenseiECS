@@ -10,6 +10,8 @@ namespace KenseiECS.Demo.Headless {
     /// first upgrade offer. Usage:
     ///   KenseiECS.Demo.Headless [--frames 5000] [--stress 1] [--god] [--seed 1] [--toggle] [--json]
     /// --toggle switches every system off for 100 frames in turn (overlay robustness).
+    /// Every run ends with two self-checks: Restart brings back a fresh run, and a level-up
+    /// screen held open for any number of frames does not change the run.
     /// Exits 0 on success, 1 on any exception.
     /// </summary>
     public static class Program {
@@ -173,6 +175,7 @@ namespace KenseiECS.Demo.Headless {
                 throw new InvalidOperationException($"Restart did not reset the run: t={fresh.TimeSec} kills={fresh.Kills} level={fresh.Level}");
             }
             Console.WriteLine($"Restart:       ok (t={fresh.TimeSec:0.0}s, enemies={game.EnemyCount}, sprites={game.SpriteCount})");
+            Console.WriteLine($"Pause:         {CheckPause(seed, stress, god)}");
             using (var doc = JsonDocument.Parse(stats)) {
                 var root = doc.RootElement;
                 Console.WriteLine($"Stats:         entities={root.GetProperty("entities").GetInt32()} filters={root.GetProperty("filters").GetArrayLength()} pools={root.GetProperty("pools").GetArrayLength()} systems={root.GetProperty("systems").GetArrayLength()} timings={root.GetProperty("timings").GetBoolean()}");
@@ -190,6 +193,88 @@ namespace KenseiECS.Demo.Headless {
         }
 
         private const int HordeGameUpgradeCount = 10;
+
+        /// <summary>
+        /// A paused frame is not a simulation frame: two runs with the same seed and inputs, one
+        /// answering every level-up offer at once and one holding each screen open for a few
+        /// frames (1, 2, 3, 1, ...: odd and even lengths), must stay identical frame for frame.
+        /// Throws at the first difference; returns the summary line.
+        /// </summary>
+        private static string CheckPause(int seed, float stress, bool god) {
+            const float dt = 1f / 60f;
+            const int minFrames = 1200, maxFrames = 6000, wantScreens = 3;
+            var prompt = new HordeGame(seed) { StressMultiplier = stress, GodMode = god };
+            var held = new HordeGame(seed) { StressMultiplier = stress, GodMode = god };
+            int screens = 0, pausedFrames = 0, f = 0;
+            for (; f < maxFrames && (f < minFrames || screens < wantScreens); f++) {
+                float t = f * dt;
+                float angle = t * 0.55f + 0.6f * MathF.Sin(t * 0.13f);
+                float ix = MathF.Cos(angle), iy = MathF.Sin(angle);
+                float hx = ix, hy = iy;
+                Steer(prompt, ref ix, ref iy);
+                Steer(held, ref hx, ref hy);
+                prompt.Tick(dt, ix, iy);
+                held.Tick(dt, hx, hy);
+                ComparePause(prompt, held, f, "after the frame");
+
+                while (prompt.Hud.Status == GameStatus.LevelUp) {
+                    int hold = 1 + screens % 3;
+                    for (int k = 0; k < hold; k++) {
+                        held.Tick(dt, hx, hy);
+                        pausedFrames++;
+                    }
+                    ComparePause(prompt, held, f, $"after {hold} paused frame(s)");
+                    prompt.ChooseUpgrade(0);
+                    held.ChooseUpgrade(0);
+                    screens++;
+                }
+                if (prompt.Hud.Status == GameStatus.GameOver) {
+                    break;
+                }
+            }
+            if (screens == 0) {
+                throw new InvalidOperationException($"Pause check: no level-up screen in {f} frames, nothing was compared");
+            }
+            return $"ok ({screens} level-up screens held for {pausedFrames} paused frames over {f} frames: same run as without them)";
+        }
+
+        private static void ComparePause(HordeGame prompt, HordeGame held, int frame, string when) {
+            ulong a = StateHash(prompt), b = StateHash(held);
+            if (a != b) {
+                var p = prompt.Hud;
+                var h = held.Hud;
+                throw new InvalidOperationException(
+                    $"Pause check: the run that held its level-up screens open differs from the one that did not, at frame {frame} {when}: " +
+                    $"t={p.TimeSec}/{h.TimeSec} kills={p.Kills}/{h.Kills} level={p.Level}/{h.Level} hp={p.Hp}/{h.Hp} " +
+                    $"enemies={prompt.EnemyCount}/{held.EnemyCount} sprites={prompt.SpriteCount}/{held.SpriteCount}");
+            }
+        }
+
+        // Everything a host can see of a run: the HUD and every sprite, bit for bit (FNV-1a).
+        private static ulong StateHash(HordeGame game) {
+            ulong hash = 14695981039346656037UL;
+            var hud = game.Hud;
+            Mix(ref hash, BitConverter.SingleToInt32Bits(hud.Hp));
+            Mix(ref hash, BitConverter.SingleToInt32Bits(hud.MaxHp));
+            Mix(ref hash, hud.Level);
+            Mix(ref hash, BitConverter.SingleToInt32Bits(hud.Xp));
+            Mix(ref hash, BitConverter.SingleToInt32Bits(hud.TimeSec));
+            Mix(ref hash, hud.Kills);
+            Mix(ref hash, (int)hud.Status);
+            Mix(ref hash, hud.Choice0);
+            Mix(ref hash, hud.Choice1);
+            Mix(ref hash, hud.Choice2);
+            Mix(ref hash, game.EnemyCount);
+            var sprites = game.RenderBuffer;
+            for (int i = 0; i < sprites.Length; i++) {
+                Mix(ref hash, BitConverter.SingleToInt32Bits(sprites[i]));
+            }
+            return hash;
+        }
+
+        private static void Mix(ref ulong hash, int value) {
+            hash = (hash ^ (uint)value) * 1099511628211UL;
+        }
 
         // Scripted pilot: circle-strafe, drift towards the nearest XP gem on
         // screen and push away from nearby enemies — a rough stand-in for a

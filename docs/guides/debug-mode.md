@@ -11,10 +11,15 @@ KenseiECS has two builds of the same code. Release keeps the hot paths free of c
 | `GetComponentTypes` / `GetComponentCount` of a dead entity | reads the slot: empty while it is free, another entity's components once it is reused | throws |
 | A listener re-adds a component to the entity being destroyed on every removal pass | `DestroyEntity` never returns | throws after 1,000 passes |
 | `Remove` of a missing component | no-op | no-op |
+| A filter with `Exc` only, or with no constraints at all (`world.Filter<Exc<Died>>()`) | `End()` throws | `End()` throws |
+| `world.Subscribe(entity, view)` without the listener type (also `Unsubscribe`, `UnsubscribeLater`, `CreateWithListener`) | not checked: C# infers the view's class, so the call works on a `Listeners<ViewClass>` that no system reads and the view is never called | not checked |
+| `world.AddEvent` of a type with no `OneFrame<EventBuffer<T>>()` or `DelHere` registration | not checked: the events are never removed, and every consumer reads them again each frame | not checked |
 | `DestroyEntity` of a dead entity | no-op | no-op |
 | `CopyEntity` of a dead entity | returns `Entity.Null` | throws |
 | `GetEntity` on a dead slot | dead handle | dead handle |
-| Removing an unvisited entity from an iterated filter (would double-visit) | double visit | throws |
+| A `CommandBuffer` command on a `PendingEntity` of another buffer, of a recording the buffer has played back or cleared since (also right after `Playback`, before anything else is recorded), or a `default` one | not checked: the command goes to whichever entity has that id in the buffer, or to the one an earlier `Playback` created under it | throws; the command is not recorded |
+| Removing an unvisited entity from an iterated filter (would double-visit) | double visit | throws once the removal is complete: the entity has left the filter, the other filters are updated and an entity left without components is destroyed, so the world is consistent after the exception (up to 2.4.0 it threw in the middle: the entity stayed in the iterated filter without the component). Inside `DestroyEntity` the destroy is interrupted like by any exception: the slot is released and the components not removed yet stay orphaned until `Clear` |
+| A `Filter.Enumerator` driven by hand (`GetEnumerator`, `MoveNext`) and never disposed | nothing to check | `World.NextTick` outside a `Run`, or the end of the outermost `SystemsRunner.Run`, releases the filter's iteration guard and throws, naming the filter; up to 2.4.0 the guard stayed held and later removals from the filter threw the double-visit error at random. A `foreach` over a filter that is wrapped around a root `Run()` or a `World.NextTick()`, outside any `Run`, looks the same from there and gets the same report: `Run()` throws from its `NextTick` before any system ran, so the systems are skipped for that frame, and the loop goes on with its guard released. Drive the frames from outside a loop over a filter |
 | Runner: `Run` before `Init` | not checked: the systems run without their `Init` | throws |
 | Runner: `Add` after `Init` | not checked: `Init` is not called for the system | throws |
 | Runner: unknown name in `SetActive` / `IsActive` / `GetRunner` | ignored: does nothing, returns `false`, returns `null` | throws |
@@ -23,7 +28,7 @@ KenseiECS has two builds of the same code. Release keeps the hot paths free of c
 | `EcsBootstrap`: `Configure` registers something in the update runner under `"fixed"` or `"late"` | not checked: the name reaches two registrations | `Awake` throws right after `Configure` |
 | Runner: `SetActive` / `IsActive` on a system without `Run` (Init/Destroy only) | does nothing / returns `false` | throws |
 | Nested runner with a different World / SharedData | silently ignored | throws |
-| `CreateEntity` / `Pool<T>` after `World.Destroy` | `NullReferenceException` | `ObjectDisposedException` |
+| `CreateEntity` / `Pool<T>` after `World.Destroy` | `NullReferenceException` on Mono and .NET; on IL2CPP, which skips null checks in `World`, a read through a null reference that crashes the player (an access violation, not an exception) | `ObjectDisposedException` |
 | `World.Clear` / `ReserveEntities` / any `Reserve` (world, pool, filter) / `Filter` after `World.Destroy` | `ObjectDisposedException` | `ObjectDisposedException` |
 | A reserved storage array grows past its reserve (`ReserveEntities`, `pool.Reserve`, `filter.Reserve`) | not checked | counted in `GrowthsAfterReserve`, the first one kept in `FirstGrowthAfterReserve`, logged by `EcsProfiler` while it records that world; growth of a pool or filter nothing reserved is not counted, and `EcsProfiler` logs it marked `(not reserved)` |
 

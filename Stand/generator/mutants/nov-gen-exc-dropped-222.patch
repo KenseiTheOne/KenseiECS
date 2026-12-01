@@ -1,7 +1,8 @@
 Mutant: nov-gen-exc-dropped-222
 Kind: bug
 Since: 2.2.2
-Version-note: the 2.2.2 generator; nov-gen-exc-dropped is the same mutant for 2.2.1 and older
+Until: 2.4.0
+Version-note: the generator of 2.2.2 to 2.4.0; nov-gen-exc-dropped is the same mutant for 2.2.1 and older, nov-gen-exc-dropped-250 for 2.5.0 (the types are read into lists first)
 Expect: R-WRONG-INJECTION
 Why: Same class in a new place (completeness critique): silent wrong injection, the [Exc] constraints are not emitted and the filter field gets Inc/Any only. Not null, not a diagnostic: only the value check sees it.
 

@@ -228,18 +228,23 @@ namespace KenseiStand.Generator {
         private static UnitResult RunUnit(ProgramModel p, Asm asm, string name, List<MetadataReference> extra, string[] defines, bool instrument) {
             var unit = new UnitResult { Asm = asm, Files = Renderer.Render(p, asm, instrument) };
             var parse = new CSharpParseOptions(LanguageVersion.CSharp9, preprocessorSymbols: defines);
-            var trees = unit.Files.Select(f => CSharpSyntaxTree.ParseText(f.Text, parse, path: f.Path)).ToList();
+            // Late files (ProgramModel.LateTypes) are part of the program but not of what the generator sees: they join
+            // the compilation after it ran, like the output of another source generator.
+            var early = unit.Files.Where(f => !f.Late).Select(f => CSharpSyntaxTree.ParseText(f.Text, parse, path: f.Path)).ToList();
+            var late = unit.Files.Where(f => f.Late).Select(f => CSharpSyntaxTree.ParseText(f.Text, parse, path: f.Path)).ToList();
+            var trees = early.Concat(late).ToList();
             var refs = (instrument ? BaseRefs.Value : CleanRefs.Value).Concat(extra).ToList();
             var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Disable, allowUnsafe: true,
                 concurrentBuild: false);
-            var compilation = CSharpCompilation.Create(name, trees, refs, options);
+            var compilation = CSharpCompilation.Create(name, early, refs, options);
+            var whole = late.Count == 0 ? compilation : compilation.AddSyntaxTrees(late);
 
             // Without the generator every error must be one that generated members resolve; anything
             // else means the stand produced a broken program, which is never reported as a finding.
-            var before = compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
+            var before = whole.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
             var beforeKeys = new HashSet<string>(before.Select(Key));
             foreach (var d in before) {
-                var diag = ToDiag(compilation, d, trees);
+                var diag = ToDiag(whole, d, trees);
                 unit.PreErrors.Add(diag.Id + "@" + (diag.ClassId ?? diag.ClassName ?? "?"));
                 var owner = p.Cls(diag.ClassId) ?? p.Classes.FirstOrDefault(c => c.Asm == asm && c.Plain == diag.ClassName);
                 // A missing OnInit declaration, Init or override target is explained by the generator only
@@ -261,6 +266,9 @@ namespace KenseiStand.Generator {
             GeneratorDriver driver = CSharpGeneratorDriver.Create(CreateGenerators(), parseOptions: parse);
             driver = driver.RunGeneratorsAndUpdateCompilation(compilation, out var output, out var genDiagnostics);
             unit.GeneratorMs = sw.Elapsed.TotalMilliseconds;
+            if (late.Count > 0) {
+                output = output.AddSyntaxTrees(late);
+            }
             var run = driver.GetRunResult();
             foreach (var r in run.Results) {
                 if (r.Exception != null) {
@@ -458,7 +466,7 @@ namespace KenseiStand.Generator {
                 if (c == null) {
                     continue;
                 }
-                foreach (var f in c.Fields.Where(f => !f.Static)) {
+                foreach (var f in c.Fields.Where(f => f.Injected)) {
                     var info = t.GetField(f.Name.TrimStart('@'), BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
                     if (info == null) {
                         continue;
@@ -621,6 +629,10 @@ namespace KenseiStand.Generator {
         private static Type ComponentOf(string name) => typeof(Probe).Assembly.GetType(name.Replace("global::", "").TrimEnd('?'));
 
         private static WrongValue CheckFilter(FieldModel f, object value, World world) {
+            if (f.Inc.Concat(f.Exc).Concat(f.Any).Any(ProgramModel.IsLateType)) {
+                // A late type lives in the program's own assembly, not in StandShared: its filter is not rebuilt here.
+                return null;
+            }
             var inc = f.Inc.Where(t => t != "").Select(ComponentOf).ToList();
             var exc = f.Exc.Select(ComponentOf).ToList();
             var any = f.Any.Select(ComponentOf).ToList();

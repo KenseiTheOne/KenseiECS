@@ -17,7 +17,7 @@ public sealed class GameBootstrap : EcsBootstrap {
 }
 ```
 
-It implements `IEcsWorldProvider` and `IEcsSystemsProvider`, so the World Inspector, Profiler and Systems windows find it automatically (see [Debug Tools](./debug-tools.md)).
+It implements `IEcsWorldProvider` and `IEcsSystemsProvider`, so the World Inspector, Profiler and Systems windows list its world first, labelled with its GameObject (see [Debug Tools](./debug-tools.md)).
 
 `World` already exists when `Configure` runs, so that is the place to reserve storage for the peak: `World.ReserveEntities(n)`, and `World.Pool<T>().Reserve(count)` for the types whose count changes during play. The filters that systems create later, in `Init`, take their reserve from those types (see [Reserving for the peak](../guides/world-config.md#reserving-for-the-peak)).
 
@@ -28,12 +28,61 @@ It implements `IEcsWorldProvider` and `IEcsSystemsProvider`, so the World Inspec
 | `Awake` | Creates the `World` (from `CreateConfig()`), the `SharedData` and the three runners, calls `Configure`, then attaches the fixed and late runners to the update runner as the named phases `"fixed"` and `"late"`. |
 | `Start` | Calls `Systems.Warmup()`, or only `Systems.Init()` when **Warmup On Start** is unticked in the inspector (on by default). |
 | `Update` / `FixedUpdate` / `LateUpdate` | Runs the matching runner (`Systems`, `FixedUpdateSystems`, `LateUpdateSystems`), but only while that runner's `IsInitialized` is true. |
-| `OnDestroy` | Destroys the systems, then the world. |
+| `OnDestroy` | Destroys the systems, then the world, also when the `Destroy` of a system throws. If `World.Destroy` throws too, the systems' exception is the one Unity reports (the first one wins) and the world's is logged as an error next to it. After an exception the world is destroyed all the same (`IsDestroyed` is true, and it is gone from the lists of the editor windows): `World.Destroy` finishes before it rethrows. |
 
 Because everything is created in `Awake`, `World` and `Shared` are already usable from other scripts' `Start`.
 
 ::: tip Why the IsInitialized guard
 `Init` can throw part-way through. Without the guard the phases would run systems that never initialized every frame (or throw every frame under `KENSEI_DEBUG`). A failed `Init` destroys the systems initialized before the failure, leaves every runner uninitialized and starts over on the next call — see the [lifecycle contract](../concepts/runner.md#lifecycle-contract). Each message checks its own runner: if `Awake` failed before the phases were registered (an exception in `Configure`, or a [reserved name](#reserved-names) under `KENSEI_DEBUG`), `Init` never reaches them, so `FixedUpdate` and `LateUpdate` do nothing instead of throwing every frame and advancing the world tick like a root runner (2.2.1 and earlier checked only `Systems`).
+:::
+
+### Unity messages in a subclass
+
+`Awake`, `Start`, `Update`, `FixedUpdate`, `LateUpdate` and `OnDestroy` are `protected virtual`. A subclass that needs one of them overrides it and calls the base method:
+
+```csharp
+public sealed class GameBootstrap : EcsBootstrap {
+    protected override void Awake() {
+        base.Awake();                    // creates World, Shared and the runners, calls Configure
+        World.CreateEntity(new Player());
+    }
+
+    protected override void OnDestroy() {
+        SaveProgress(World);             // the world is still alive here
+        base.OnDestroy();                // destroys the systems, then the world
+    }
+
+    protected override void Configure(SystemsRunner update, SystemsRunner fixedUpdate, SystemsRunner lateUpdate, SharedData shared) { /* ... */ }
+}
+```
+
+Unity calls only the most derived method with the name of a message. A subclass method that merely has the same name (`private void Awake() { ... }`, or one declared `new`) therefore replaces the bootstrap's method instead of adding to it:
+
+| Replaced | What stops working |
+|---|---|
+| `Awake` | The world is never created and `Configure` is never called. |
+| `Start` | The systems are never initialized, so none of them runs. |
+| `Update` / `FixedUpdate` / `LateUpdate` | The systems of that runner never run. |
+| `OnDestroy` | The systems and the world are never destroyed. |
+
+Such a method is reported three ways:
+
+- the compiler warns about it: `warning CS0114: 'GameBootstrap.Awake()' hides inherited member 'EcsBootstrap.Awake()'` (no warning when the method is declared `new`);
+- in the editor and under `KENSEI_DEBUG`, `Awake` logs an error for every replaced `Start`, `Update`, `FixedUpdate`, `LateUpdate` and `OnDestroy`, naming the class and the method. A replacing method that calls the one it hides (`protected new virtual void Update() { base.Update(); }`) passes the message on and is not reported;
+- when `Awake` itself was replaced, the first of `Start`, `Update`, `FixedUpdate` and `LateUpdate` to run logs one error (`EcsBootstrap: GameBootstrap has no world, because EcsBootstrap.Awake() did not run…`), in every build, and the bootstrap does nothing after that.
+
+A method with the name of a message and **with parameters** is a separate trap, and the compiler says nothing about it: for C# `public void Update(float dt)` is an unrelated overload. Unity finds a message by name alone. In the most derived class that declares a method of that name it takes the first one declared; if that method has parameters, Unity calls nothing and does not look for another, so `EcsBootstrap.Update()` is never called and the update systems never run. The editor logs `Script error (GameBootstrap): Update() can not take parameters.` once and goes on.
+
+```csharp
+public sealed class GameBootstrap : EcsBootstrap {
+    public void Update(float dt) { /* ... */ }   // stops EcsBootstrap.Update(): rename it (Tick, Step, ...)
+}
+```
+
+In the editor and under `KENSEI_DEBUG`, `Awake` logs an error for every such `Start`, `Update`, `FixedUpdate`, `LateUpdate` and `OnDestroy`, with the signature and what stops working (`EcsBootstrap: GameBootstrap.Update(Single dt) has the name of the Unity message Update and takes parameters…`); for `Awake` the "has no world" error names the method instead. An overload Unity never looks at is not reported: one declared after the parameterless method in the same class, one in a base of the class that declares the parameterless method, or a static one. The fix is the same in every case: give the method another name.
+
+::: info Changed in 2.5.0
+Up to 2.4.0 these methods were private, so a subclass could not call them and nothing warned about a method with the same name (with or without parameters): a subclass `Awake` left the world uncreated, and `Start` and `Update` then threw `NullReferenceException` on every frame; a subclass `Start`, `Update` or `OnDestroy` switched off initialization, the update systems or the cleanup with no message at all.
 :::
 
 The fixed and late runners are nested, named runners of the root one, so:
@@ -67,6 +116,7 @@ In 2.2.0 and 2.2.1 the same name under `KENSEI_DEBUG` failed inside `AddPhase` w
 | `Shared` | Shared data passed to every system's `Init`. |
 | `Configure(update, fixedUpdate, lateUpdate, shared)` | Abstract. Register systems, one-frame components and shared data. Called once from `Awake`. The names `"fixed"` and `"late"` are [reserved](#reserved-names) in `update`. |
 | `CreateConfig()` | Virtual. Returns `WorldConfig.Default()`; override to tune initial capacities (see [WorldConfig](../guides/world-config.md)). |
+| `Awake()`, `Start()`, `Update()`, `FixedUpdate()`, `LateUpdate()`, `OnDestroy()` | Protected virtual Unity messages (see [Lifecycle](#lifecycle)). An override must call the base method: see [Unity messages in a subclass](#unity-messages-in-a-subclass). |
 
 A GameObject can carry only one bootstrap (`[DisallowMultipleComponent]`).
 
@@ -98,7 +148,7 @@ public sealed class GameBootstrap : EcsBootstrap {
 
 ### Without EcsBootstrap
 
-The editor windows only need the two provider interfaces, so a hand-written entry point works too — implement them on any `MonoBehaviour`:
+The editor windows list every world and every initialized root runner even without a provider, so a hand-written entry point works too. Implement the two provider interfaces on its `MonoBehaviour` to have its world listed first and labelled with the GameObject:
 
 ```csharp
 public class MyBootstrap : MonoBehaviour, IEcsWorldProvider, IEcsSystemsProvider {

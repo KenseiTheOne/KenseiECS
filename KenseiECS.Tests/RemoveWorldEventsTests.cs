@@ -121,7 +121,9 @@ namespace KenseiECS.Tests {
         }
 
         // The entity that took the slot never had the component: up to 2.2.1 its removal arrived
-        // after the new entity's own events.
+        // after the new entity's own events. Since 2.5.0 the world listeners not told of the removal yet
+        // are told when the slot is handed to the new entity, before its events: the removal is
+        // reported for the old entity (GetEntity of the slot still names it then).
         [Test]
         public void Remove_ListenerReplacesEntity_NoRemovalReportedForTheNewEntity() {
             var (world, e, model) = Setup();
@@ -134,6 +136,7 @@ namespace KenseiECS.Tests {
             Assert.That(model.Errors, Is.Empty);
             Assert.That(model.Believes<RwOther>(listener.Spawned), Is.True);
             Assert.That(model.Believes<RwImmune>(listener.Spawned), Is.False);
+            Assert.That(model.Believes<RwImmune>(e), Is.False, "the old entity's removal is reported");
             WorldInvariants.AssertConsistent(world, "after Remove");
         }
 

@@ -1,0 +1,19 @@
+Mutant: kecs019-silent-250
+Kind: bug
+Since: 2.5.0
+Version-note: KECS019 exists from 2.5.0
+Expect: R-MISSING-KECS
+Why: Rollback of a 2.5.0 diagnostic: a filter field with a type in [Exc] and in [Inc] or [Any] is generated without KECS019, the build goes through and the filter throws when Init builds it, as up to 2.4.0 (guide 2.5.0: 'A type in [Exc] that is also in [Inc] or [Any] is the error KECS019: the filter would throw when Init builds it').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -1315,8 +1315,5 @@
+                         || !CheckVisibleTypes(context, field, "Any", anyTypes)) {
+                         continue;
+                     }
+-                    if (!CheckNotExcluded(context, field, "Inc", incTypes, excTypes) || !CheckNotExcluded(context, field, "Any", anyTypes, excTypes)) {
+-                        continue;
+-                    }
+                     var call = new StringBuilder("world.Filter()");
+                     AppendTypeCalls(call, "Inc", incTypes);

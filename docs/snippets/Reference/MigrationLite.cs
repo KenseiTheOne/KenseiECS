@@ -40,7 +40,9 @@ namespace Docs.Snippets.Reference.Migration.Lite {
                 foreach (int t in _targets) {
                     if (Hits(e, t)) {
                         _world.DelEntity(e);
-                        if (!_damage.Has(t)) {
+                        if (_damage.Has(t)) {
+                            _damage.Get(t).Value += 10;   // a second projectile on this target this frame
+                        } else {
                             _damage.Add(t).Value = 10;
                         }
                         break;

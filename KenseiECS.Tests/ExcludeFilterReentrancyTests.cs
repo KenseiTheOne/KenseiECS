@@ -207,8 +207,10 @@ namespace KenseiECS.Tests {
 
             world.Add(e, new XFrozen());
 
-            Assert.That(log.Events, Is.EqualTo(new[] { "-" + nameof(XFrozen) }),
-                "the removal is reported; an Added after it would leave listeners thinking the entity has Frozen");
+            // Up to 2.4.0 the removal was reported alone: a world listener heard of a component leaving
+            // that it was never told had arrived.
+            Assert.That(log.Events, Is.Empty,
+                "the filter listener undid the Add before any world listener heard of it: they hear of neither");
         }
 
         [Test]
@@ -253,11 +255,12 @@ namespace KenseiECS.Tests {
             }
         }
 
-        // Documented (world events guide, architecture): the outer Add checks the mask bit, which the
-        // re-add set again, so world listeners hear of the removal and of two additions; typed
-        // listeners get one OnAdded, from the nested Add. As in 2.2.1.
+        // The removal and the re-add are nested in the outer Add, which no world listener has heard
+        // of yet: they hear of neither, and then of the outer Add, since the entity (same generation)
+        // has the component again. Typed listeners get one OnAdded, from the nested Add. Up to 2.4.0
+        // world listeners heard of the removal and of two additions.
         [Test]
-        public void Add_FilterListenerRemovesAndAddsBack_WorldListenersGetTwoAdditions() {
+        public void Add_FilterListenerRemovesAndAddsBack_WorldListenersGetOneAddition() {
             var world = new World();
             world.Filter().Inc<XStunned>().End().AddListener(new RemoveAndAddBackOnEnter { World = world });
             var typed = new CountAdded();
@@ -269,7 +272,7 @@ namespace KenseiECS.Tests {
             world.Add(e, new XStunned());
 
             Assert.That(world.Has<XStunned>(e), Is.True);
-            Assert.That(log.Events, Is.EqualTo(new[] { "-" + nameof(XStunned), "+" + nameof(XStunned), "+" + nameof(XStunned) }));
+            Assert.That(log.Events, Is.EqualTo(new[] { "+" + nameof(XStunned) }));
             Assert.That(typed.Added, Is.EqualTo(1));
         }
     }

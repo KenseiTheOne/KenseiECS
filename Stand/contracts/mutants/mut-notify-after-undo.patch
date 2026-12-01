@@ -1,0 +1,36 @@
+Mutant: mut-notify-after-undo
+Kind: bug
+Since: 2.5.0
+Version-note: rolls back a fix of 2.5.0 (CHANGELOG [Unreleased]); 2.4.0 and older trees have the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.4.0 (review of the core)
+Configs: rel, dbg
+Expect: known RV4 found
+Expect: defect undo:filter-listener-removes-on-enter repro-verified
+Expect: defect undo:world-listener-removes-on-added repro-verified
+Expect: defect undo:filter-listener-adds-back-on-leave repro-verified
+Why: a notification does not end once a listener undid its change: the listeners after it are told of a change that no longer holds (the filter and world dispatch loops of 2.4.0 did not stop either)
+
+diff --git a/KenseiECS/Core/Filter.cs b/KenseiECS/Core/Filter.cs
+--- a/KenseiECS/Core/Filter.cs
++++ b/KenseiECS/Core/Filter.cs
+@@ -660,7 +660,7 @@
+             try {
+                 for (int i = 0; i <= last; i++) {
+                     // No user code ran between the change and the first listener.
+-                    if (i != 0 && Contains(entityIndex) != entered) {
++                    if (i < 0 && Contains(entityIndex) != entered) {
+                         break;
+                     }
+                     var listener = listeners[i];
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -2879,7 +2879,7 @@
+                     if (i <= _notify[depth].Told) {
+                         continue;
+                     }
+-                    if ((i != 0 || !settled) && !ChangeHolds(slot, generation, key, kind)) {
++                    if (i < 0 && !ChangeHolds(slot, generation, key, kind)) {
+                         return;
+                     }
+                     var listener = listeners[i];

@@ -4,8 +4,11 @@ using System.Threading;
 
 namespace KenseiECS {
     /// <summary>
-    /// Work over an index range [start, end). Implement on a struct so the
-    /// runner copies it to each worker without boxing.
+    /// Work over an index range [start, end). Implement on a struct: the runner
+    /// keeps one copy of it, without boxing, and every worker and the calling
+    /// thread execute that same copy. A field the job writes is therefore shared
+    /// by all threads and never reaches the struct passed to Run: keep results in
+    /// component data, or in an array the job references and indexes by its range.
     ///
     /// Usage with a filter:
     /// <code>
@@ -50,7 +53,8 @@ namespace KenseiECS {
             void Execute(int start, int end);
         }
 
-        // One instance per job type, reused: the job struct is copied in before each Run.
+        // One instance per job type, reused: the job struct is copied in before each Run, and every
+        // thread executes that one copy.
         private sealed class Executor<TJob> : IExecutor where TJob : struct, IRangeJob {
             public TJob Job;
 

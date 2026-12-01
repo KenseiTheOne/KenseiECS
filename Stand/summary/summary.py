@@ -1144,11 +1144,34 @@ MUST_CATCH_RULE = ("caught means not absent and not not-run: defect, regression,
                    "CHANGELOG.md, README.md)")
 
 
+def has_unreleased_changes(src):
+    """True when the tree's CHANGELOG.md starts with a non-empty [Unreleased] section on top of the release that
+    package.json names: a working copy between releases, which already holds (and documents) the next one's fixes.
+    The modules treat such a tree as the next patch version (README, The versioned contract)."""
+    try:
+        with open(os.path.join(src, "CHANGELOG.md"), encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return False
+    heads = list(re.finditer(r"^## \[([^\]]+)\]", text, re.M))
+    if not heads or heads[0].group(1).strip().lower() != "unreleased":
+        return False
+    end = heads[1].start() if len(heads) > 1 else len(text)
+    if not text[heads[0].end():end].strip():
+        return False
+    version = pkg_version(src)
+    last = heads[1].group(1) if len(heads) > 1 else None
+    return not (version and last and version_tuple(version) > version_tuple(last))
+
+
 def must_catch(catalog, entries, src):
     """The release check of the catalog: the entries marked "mustCatchOn": <version> (the problems found on that
-    release by the game project and the Windows review) must all be caught on a tree of that version (see
-    MUST_CATCH_RULE). None when the tree is of no such version."""
+    release by the game project and the reviews) must all be caught on a tree of that version (see
+    MUST_CATCH_RULE). None when the tree is of no such version, and for a working copy that has unreleased
+    changes on top of that version: it is the next release in the making, where those problems should be gone."""
     version = pkg_version(src)
+    if has_unreleased_changes(src):
+        return None
     wanted = [e for e in catalog["entries"] if e.get("mustCatchOn") and version
               and version_tuple(e["mustCatchOn"]) == version_tuple(version)]
     if not wanted:
@@ -1703,7 +1726,7 @@ def render_summary(s, catalog):
         L.append("")
         L.append("## Must-catch entries of %s" % mc["release"])
         L.append("")
-        L.append("The problems found on %s by the game project and the Windows review (catalog field `mustCatchOn`): "
+        L.append("The problems found on %s by the game project and the reviews (catalog field `mustCatchOn`): "
                  "the stand must catch every one of them on a %s tree. %s." % (mc["release"], mc["release"], mc["rule"][0].upper() + mc["rule"][1:]))
         L.append("")
         L.append("| id | status | caught | why |")
@@ -2136,8 +2159,8 @@ def cmd_catalog_md(a):
     must = sorted({e["mustCatchOn"] for e in catalog["entries"] if e.get("mustCatchOn")})
     if must:
         L.append("")
-        L.append("An id marked \u2020 must be caught on a %s tree (catalog field `mustCatchOn`: the problems the game project and "
-                 "the Windows review found there): %s." % (", ".join(must), MUST_CATCH_RULE))
+        L.append("An id marked \u2020 must be caught on a tree of the version it was found on (%s; catalog field `mustCatchOn`: the "
+                 "problems the game project and the reviews found there): %s." % (", ".join(must), MUST_CATCH_RULE))
     groups = {g["id"]: g["title"] for g in catalog["groups"]}
     for gid, gtitle in groups.items():
         ids = [e["id"] for e in catalog["entries"] if e["group"] == gid]

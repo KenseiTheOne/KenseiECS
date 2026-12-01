@@ -1,5 +1,7 @@
 Mutant: diag-args-kecs008-field-type
 Kind: bug
+Until: 2.4.0
+Version-note: 2.5.0 reads the types of a filter attribute into a list first (AttributeTypes); diag-args-kecs008-field-type-250 is the same mutant there
 Expect: R-KECS-TEXT
 Why: Wrong diagnostic text in another place, an argument: KECS008 names the type of the field (KenseiECS.Filter) instead of the type in [Inc]/[Exc]/[Any] that is not a component, so the message points at the wrong type.
 

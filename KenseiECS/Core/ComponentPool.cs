@@ -1,6 +1,6 @@
 using System;
-using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 #if ENABLE_IL2CPP
 using Unity.IL2CPP.CompilerServices;
 #endif
@@ -27,16 +27,16 @@ namespace KenseiECS {
     public sealed class ComponentPool<T> : ComponentPoolBase where T : struct, IComponent {
         private T[] _denseData;
 
-        // Auto-reset delegate — cached at construction, null if T doesn't implement IAutoReset.
+        // AutoReset / AutoCopy: one boxed default(T) seen through the interface, made at construction,
+        // null if T does not implement it. The hooks are called through the interface on that box
+        // (the component is passed by ref, so a call boxes nothing). A plain interface call, so
+        // trimming (.NET trimming, NativeAOT, Unity managed stripping) keeps every implementation
+        // of a type it keeps, and nothing is looked up by reflection.
         // Hot paths test this instance field rather than a static readonly flag:
         // IL2CPP does not fold static readonly into a constant and would pay a
         // class-init check plus an RGCTX load on every Remove.
-        private delegate void AutoResetHandler(ref T component);
-        private readonly AutoResetHandler _autoReset;
-
-        // Auto-copy delegate — cached at construction, null if T doesn't implement IAutoCopy
-        private delegate void AutoCopyHandler(ref T component);
-        private readonly AutoCopyHandler _autoCopy;
+        private readonly IAutoReset<T> _autoReset;
+        private readonly IAutoCopy<T> _autoCopy;
 
         // Ownership of a pooled list (EventBuffer<T>), null for every other type. Every store of a
         // value goes through it, so a copy that outlived its component cannot put a list that went
@@ -48,6 +48,11 @@ namespace KenseiECS {
 
         // Change version per dense slot, null unless TrackChanges() was called.
         private int[] _changedVersions;
+
+        // The world's change counter has passed int.MaxValue and started again (World.ChangeVersionWrapped,
+        // copied here when it happens and when tracking starts): ChangedSince compares by age from then
+        // on, and reads this flag instead of the world's on every call.
+        private bool _changeCounterWrapped;
 
         // Add/Remove take the hooked path: listeners, owning group or change tracking present, plus a
         // list owner (Add only: Return releases the list on Remove) or a running frame (Remove only:
@@ -109,6 +114,7 @@ namespace KenseiECS {
                 return;
             }
             _changedVersions = new int[_denseData.Length];
+            _changeCounterWrapped = _world.ChangeVersionWrapped;
             int version = _world.NextChangeVersion();
             for (int i = 0; i < _count; i++) {
                 _changedVersions[i] = version;
@@ -160,7 +166,12 @@ namespace KenseiECS {
             }
         }
 
-        /// <summary> Change version recorded for the component (from Add, Modify or MarkChanged). Requires TrackChanges. </summary>
+        /// <summary>
+        /// Change version recorded for the component (from Add, Modify or MarkChanged). Requires TrackChanges.
+        /// Compare it with <see cref="ChangedSince"/>, not with <c>&gt;</c>: the world's counter starts again
+        /// at 1 after <c>int.MaxValue</c>, and from then on the version of a component that was not written
+        /// for more than 2^30 counted writes is moved up to stay that old (see <see cref="World.ChangeVersion"/>).
+        /// </summary>
         public int ChangedVersion(int entityIndex) {
             if (_changedVersions == null) {
                 ThrowNotTracking();
@@ -173,10 +184,47 @@ namespace KenseiECS {
             return _changedVersions[_sparse[entityIndex]];
         }
 
-        /// <summary> True when the component was added or modified after the given world.ChangeVersion. </summary>
+        /// <summary>
+        /// True when the component was added or modified after the given world.ChangeVersion, also when
+        /// the world's counter has passed <c>int.MaxValue</c> and started again in between (see
+        /// <see cref="World.ChangeVersion"/> for how long a bookmark stays exact then).
+        /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool ChangedSince(int entityIndex, int version) {
-            return ChangedVersion(entityIndex) > version;
+            int changed = ChangedVersion(entityIndex);
+            // Until the counter starts again versions are ordered as plain ints.
+            return _changeCounterWrapped ? _world.ChangedAfterWrap(changed, version) : changed > version;
+        }
+
+        // World.AgeChangeVersions, called when the counter wraps and at every aging point after that: a
+        // version older than World.ChangeVersionAgeLimit counted writes gets exactly that age, so it
+        // never comes within a turn of the counter and looks new again.
+        // The write that reaches the point may be a Modify or MarkChanged in a ParallelRunner job, with
+        // other workers writing versions of this pool meanwhile (no structural change runs then, so the
+        // arrays stay), and with `current` behind what they handed out. An old version is replaced only
+        // if it is still the one read, and a version ahead of `current` counts as the newest
+        // (World.StoredChangeVersionAge): a version a worker has written is never overwritten with an
+        // old one. Several workers may age at once; each only moves old versions. The point is reached
+        // once in 2^29 writes, so the compare-exchange costs nothing that matters.
+        // wrap: the pass at the wrap of the counter, where a version stored before it may be of any age
+        // (nothing was aged yet), and none can be ahead of int.MaxValue.
+        internal override void AgeChangeVersions(int current, bool wrap) {
+            _changeCounterWrapped = true;
+            var versions = _changedVersions;
+            if (versions == null) {
+                return;
+            }
+            int oldest = current - World.ChangeVersionAgeLimit;
+            if (oldest <= 0) {
+                oldest += int.MaxValue;
+            }
+            for (int i = 0; i < _count; i++) {
+                int version = versions[i];
+                int age = wrap ? World.ChangeVersionAge(current, version) : World.StoredChangeVersionAge(current, version);
+                if (age > World.ChangeVersionAgeLimit) {
+                    System.Threading.Interlocked.CompareExchange(ref versions[i], oldest, version);
+                }
+            }
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -202,7 +250,11 @@ namespace KenseiECS {
             }
         }
 
-        /// <summary> Register a typed listener notified on Add (after filters update) and Remove (before AutoReset). </summary>
+        /// <summary>
+        /// Register a typed listener notified on Add (after filters update) and Remove (before AutoReset).
+        /// It hears the changes that happen after it subscribed: registered by a filter or world listener
+        /// while an Add of this pool is running, it gets no OnAdded for that Add.
+        /// </summary>
         public void AddListener(IComponentListener<T> listener) {
             var old = _listeners ?? Array.Empty<IComponentListener<T>>();
             var grown = new IComponentListener<T>[old.Length + 1];
@@ -257,19 +309,11 @@ namespace KenseiECS {
             : base(world, ComponentType<T>.Index, typeof(T), sparseCapacity, denseCapacity) {
             _denseData = new T[denseCapacity];
 
-            // Closed delegates over one boxed default(T) instead of MakeGenericType —
-            // runtime generic instantiation of a value-type bridge is not AOT-safe
-            // (ExecutionEngineException on IL2CPP). One boxing allocation per pool.
-            // The interface map resolves explicit implementations too.
-            if (typeof(IAutoReset<T>).IsAssignableFrom(typeof(T))) {
-                var method = InterfaceMethod(typeof(IAutoReset<T>));
-                _autoReset = (AutoResetHandler)Delegate.CreateDelegate(typeof(AutoResetHandler), default(T), method);
-            }
-
-            if (typeof(IAutoCopy<T>).IsAssignableFrom(typeof(T))) {
-                var method = InterfaceMethod(typeof(IAutoCopy<T>));
-                _autoCopy = (AutoCopyHandler)Delegate.CreateDelegate(typeof(AutoCopyHandler), default(T), method);
-            }
+            // No MakeGenericType and no reflection: runtime generic instantiation of a value-type
+            // bridge is not AOT-safe (ExecutionEngineException on IL2CPP), and a method found
+            // through the interface map is invisible to trimming. One boxing allocation per hook.
+            _autoReset = (object)default(T) as IAutoReset<T>;
+            _autoCopy = (object)default(T) as IAutoCopy<T>;
 
             // The component names its owner class (a closed generic, so AOT compiles it with the type).
             if (typeof(IPooledListComponent<T>).IsAssignableFrom(typeof(T))) {
@@ -277,9 +321,6 @@ namespace KenseiECS {
                 _addHooks = true;
             }
         }
-
-        private static MethodInfo InterfaceMethod(Type interfaceType) =>
-            typeof(T).GetInterfaceMap(interfaceType).TargetMethods[0];
 
         /// <summary>
         /// Get component by ref. O(1).
@@ -406,8 +447,10 @@ namespace KenseiECS {
                 group.OnAdded(entityIndex);
             }
 
-            // Without typed listeners when the Add starts no frame runs, and none is notified of this
-            // Add: one that a filter or world listener subscribes during it starts with the next Add.
+            // The typed listeners subscribed when the Add starts are the ones it notifies: a listener
+            // hears the changes that happen after it subscribed, and one that a filter or world
+            // listener of this Add subscribes comes after the component was stored. Without typed
+            // listeners at the start no frame runs and none is notified.
             var listeners = _listeners;
             if (listeners == null) {
                 int added = _world.OnComponentAdded(entityIndex, _typeIndex);
@@ -441,8 +484,13 @@ namespace KenseiECS {
                 }
 #endif
                 // The OnAdded dispatch starts here, after the filter and world listeners: one of them
-                // may have subscribed or unsubscribed typed listeners, the last one included.
-                listeners = _listeners;
+                // may have unsubscribed typed listeners, the last one included, and those are told of
+                // nothing more; the ones it subscribed are not told of this Add (see above). From
+                // here on the dispatch goes over the listeners it starts with.
+                var current = _listeners;
+                if (!ReferenceEquals(current, listeners)) {
+                    listeners = current == null ? null : StillSubscribed(listeners, current);
+                }
                 if (listeners != null) {
                     for (int i = 0; i < listeners.Length; i++) {
                         denseIdx = _sparse[entityIndex];
@@ -458,13 +506,60 @@ namespace KenseiECS {
             return ref RefAfterListeners(entityIndex, generation);
         }
 
-        // Remove on a pool with hooks. Without typed listeners (or running frames) no user code runs
-        // before the swap-remove: only the group swap and the version move come first.
+        // The listeners of `before` that are still subscribed (`current`), in their order: the ones an
+        // Add tells when filter or world listeners changed the pool's listeners during it. A listener
+        // subscribed twice counts twice, and loses one place per RemoveListener. Allocates; only
+        // after a listener subscribed or unsubscribed a typed listener during the Add.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static IComponentListener<T>[] StillSubscribed(IComponentListener<T>[] before, IComponentListener<T>[] current) {
+            var kept = new IComponentListener<T>[Math.Min(before.Length, current.Length)];
+            var taken = new bool[current.Length];
+            int count = 0;
+            for (int i = 0; i < before.Length && count < kept.Length; i++) {
+                for (int j = 0; j < current.Length; j++) {
+                    if (!taken[j] && ReferenceEquals(current[j], before[i])) {
+                        taken[j] = true;
+                        kept[count++] = before[i];
+                        break;
+                    }
+                }
+            }
+            if (count != kept.Length) {
+                Array.Resize(ref kept, count);
+            }
+            return kept;
+        }
+
+        // Remove on a pool with hooks. Without typed listeners (or running frames) the only user code
+        // before the swap-remove is AutoReset, which runs first: the group swap and the version move
+        // come after it.
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void RemoveHooked(int entityIndex) {
             if (_listeners != null || _frameCount != 0) {
                 RemoveNotified(entityIndex);
                 return;
+            }
+
+            TakeOut(entityIndex);
+            _world.OnComponentRemoved(entityIndex, _typeIndex);
+#if KENSEI_DEBUG
+            if (EcsProfiler.IsEnabled) {
+                EcsProfiler.OnComponentRemoved(_world, _world.Tick, entityIndex, TypeName);
+            }
+#endif
+        }
+
+        // AutoReset, group swap, version move and swap-remove of a Remove on a hooked pool.
+        // AutoReset is the one user code here and runs first, as in the plain path of Remove: if it
+        // throws, nothing has been changed for the removal yet. The component stays, its entity is
+        // still a member of the owning group (it has every owned component) and the component keeps
+        // its own change version. An AutoReset only resets the value, so it cannot tell that the
+        // group swap and the version move come after it.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void TakeOut(int entityIndex) {
+            var autoReset = _autoReset;
+            if (autoReset != null) {
+                autoReset.AutoReset(ref _denseData[_sparse[entityIndex]]);
             }
 
             var group = _ownerGroup;
@@ -478,17 +573,11 @@ namespace KenseiECS {
             }
 
             RemoveFromDense(entityIndex);
-            _world.OnComponentRemoved(entityIndex, _typeIndex);
-#if KENSEI_DEBUG
-            if (EcsProfiler.IsEnabled) {
-                EcsProfiler.OnComponentRemoved(_world, _world.Tick, entityIndex, TypeName);
-            }
-#endif
         }
 
         // Listeners run before any index is read: they may remove other components of this type and
-        // shift the dense layout. The group swap and the version move follow, right before the
-        // swap-remove itself (FinishRemove).
+        // shift the dense layout. AutoReset, the group swap and the version move follow, right before
+        // the swap-remove itself (FinishRemove).
         // A listener may remove this very component again, directly or by destroying the entity, also
         // while another component of this type is being removed (two linked entities removing each
         // other): the nested Remove finds the removal in progress (JoinRemoval), continues its
@@ -577,20 +666,10 @@ namespace KenseiECS {
             return true;
         }
 
-        // Group swap, version move, swap-remove and world update of a Remove on a hooked pool.
+        // AutoReset, group swap, version move, swap-remove and world update of a Remove on a hooked pool.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void FinishRemove(int entityIndex) {
-            var group = _ownerGroup;
-            if (group != null) {
-                group.OnRemoving(entityIndex);
-            }
-
-            var versions = _changedVersions;
-            if (versions != null) {
-                versions[_sparse[entityIndex]] = versions[_count - 1];
-            }
-
-            RemoveFromDense(entityIndex);
+            TakeOut(entityIndex);
             if (_frameCount != 0) {
                 MarkRemoved(entityIndex);
             }
@@ -728,7 +807,7 @@ namespace KenseiECS {
 
             var autoReset = _autoReset;
             if (autoReset != null) {
-                autoReset(ref _denseData[denseIdx]);
+                autoReset.AutoReset(ref _denseData[denseIdx]);
                 sparse = _sparse;
             }
 
@@ -767,6 +846,12 @@ namespace KenseiECS {
         // arrays after it. A reset that changes the world (an AutoReset should only reset the value)
         // is caught after its removal: when the pool's count or entity array moved, or a listener
         // was subscribed, the rest goes through Remove as the plain loop would.
+        // A removal that throws does not stop the cleanup, on either path: the components below it
+        // are still removed (through Remove), then the first exception leaves. What threw decides
+        // what is left of that one removal, as for a Remove: an AutoReset throws before anything was
+        // changed, so its component stays; an exception from the world's side of the removal (under
+        // KENSEI_DEBUG the report of a removal that breaks a running loop over a filter) comes after
+        // the component left the pool.
         internal void RemoveAll() {
             int count = _count;
             if (count == 0) {
@@ -778,18 +863,48 @@ namespace KenseiECS {
                 return;
             }
 
+            var autoReset = _autoReset;
+            if (autoReset == null) {
+#if KENSEI_DEBUG
+                try {
+                    RemoveAllInPlace(entities, count);
+                } catch {
+                    // Only the world's side of a removal can throw here, after the count moved: the
+                    // component of slot _count is out of the pool, the ones below it are still there.
+                    RemoveEachAfterFailure(entities, _count - 1);
+                    throw;
+                }
+#else
+                // No user code runs in this loop, so it has no handler.
+                RemoveAllInPlace(entities, count);
+#endif
+                return;
+            }
+
+            // The dense slot whose removal is running: the handler cannot tell it from the pool's
+            // count, which an AutoReset that throws has not moved and the world's side has.
+            int slot = count;
+            int rest;
+            try {
+                rest = RemoveAllResetting(entities, count, autoReset, ref slot);
+            } catch {
+                RemoveEachAfterFailure(entities, slot - 1);
+                throw;
+            }
+            if (rest >= 0) {
+                RemoveEach(entities, rest);
+            }
+        }
+
+        // The in-place loop of RemoveAll (see above) for a type without AutoReset.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void RemoveAllInPlace(int[] entities, int count) {
             var world = _world;
             int typeIndex = _typeIndex;
-            var autoReset = _autoReset;
             var sparse = _sparse;
             var data = _denseData;
             for (int i = count - 1; i >= 0; i--) {
                 int entityIndex = entities[i];
-                if (autoReset != null) {
-                    autoReset(ref data[i]);
-                    sparse = _sparse;
-                    data = _denseData;
-                }
                 data[i] = default;
                 sparse[entityIndex] = -1;
                 _count = i;
@@ -799,61 +914,92 @@ namespace KenseiECS {
                     EcsProfiler.OnComponentRemoved(world, world.Tick, entityIndex, TypeName);
                 }
 #endif
-                if (autoReset != null
-                    && (_count != i || _denseEntities != entities || _removeHooks || !world.RemovesQuietly(typeIndex))) {
-                    RemoveEach(entities, i - 1);
-                    return;
+            }
+        }
+
+        // The in-place loop of RemoveAll for a type with AutoReset. Returns the dense slot from which the
+        // rest has to go through Remove (an AutoReset changed the world), or -1. `slot` is the dense slot
+        // whose removal is running, for the caller's handler; the handler is there and not here so that
+        // nothing else of the loop is kept for it.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int RemoveAllResetting(int[] entities, int count, IAutoReset<T> autoReset, ref int slot) {
+            var world = _world;
+            int typeIndex = _typeIndex;
+            var sparse = _sparse;
+            var data = _denseData;
+            for (int i = count - 1; i >= 0; i--) {
+                int entityIndex = entities[i];
+                slot = i;
+                autoReset.AutoReset(ref data[i]);
+                sparse = _sparse;
+                data = _denseData;
+                data[i] = default;
+                sparse[entityIndex] = -1;
+                _count = i;
+                world.OnComponentRemoved(entityIndex, typeIndex);
+#if KENSEI_DEBUG
+                if (EcsProfiler.IsEnabled) {
+                    EcsProfiler.OnComponentRemoved(world, world.Tick, entityIndex, TypeName);
+                }
+#endif
+                if (_count != i || _denseEntities != entities || _removeHooks || !world.RemovesQuietly(typeIndex)) {
+                    return i - 1;
+                }
+            }
+            return -1;
+        }
+
+        // The plain loop of RemoveAll from dense slot `from` down, over the entity array it started with.
+        // A Remove that throws (a listener, AutoReset) leaves its component, as any Remove does, and
+        // does not stop the loop: the components below it are still removed, then the first exception
+        // leaves, as in the OneFrame cleanup of a SystemsRunner.Run.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void RemoveEach(int[] entities, int from) {
+            for (int i = from; i >= 0; i--) {
+                try {
+                    Remove(entities[i]);
+                } catch {
+                    RemoveEachAfterFailure(entities, i - 1);
+                    throw;
                 }
             }
         }
 
-        // The plain loop of RemoveAll from dense slot `from` down, over the entity array it started with.
+        // The rest of a RemoveAll after a Remove threw: the exception on its way out is the one
+        // reported, so the ones thrown here are dropped.
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void RemoveEach(int[] entities, int from) {
+        private void RemoveEachAfterFailure(int[] entities, int from) {
             for (int i = from; i >= 0; i--) {
-                Remove(entities[i]);
+                try {
+                    Remove(entities[i]);
+                } catch {
+                    // The first exception is the one RemoveAll reports.
+                }
             }
         }
 
-        // AutoReset and swap-remove of the hooked paths: the last component moves into the freed
-        // dense slot. Remove has its own copy for the plain path.
+        // Swap-remove of the hooked paths, after AutoReset (TakeOut): the last component moves into the
+        // freed dense slot. Remove has its own copy for the plain path.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void RemoveFromDense(int entityIndex) {
             int denseIdx = _sparse[entityIndex];
             int lastDenseIdx = _count - 1;
 
-            var autoReset = _autoReset;
-            if (autoReset != null) {
-                autoReset(ref _denseData[denseIdx]);
+            if (denseIdx != lastDenseIdx) {
+                int lastEntity = _denseEntities[lastDenseIdx];
 
-                if (denseIdx != lastDenseIdx) {
-                    int lastEntity = _denseEntities[lastDenseIdx];
-
-                    _denseEntities[denseIdx] = lastEntity;
-                    _denseData[denseIdx] = _denseData[lastDenseIdx];
-                    _sparse[lastEntity] = denseIdx;
-                }
-
-                // The freed tail slot is a bitwise duplicate of the moved live component
-                // (or the already-reset removed one) — AutoReset here would corrupt
-                // reference fields shared with the live copy, so plain default is used.
-                _denseData[lastDenseIdx] = default;
-
-                _sparse[entityIndex] = -1;
-                _count--;
-            } else {
-                if (denseIdx != lastDenseIdx) {
-                    int lastEntity = _denseEntities[lastDenseIdx];
-
-                    _denseEntities[denseIdx] = lastEntity;
-                    _denseData[denseIdx] = _denseData[lastDenseIdx];
-                    _sparse[lastEntity] = denseIdx;
-                }
-
-                _sparse[entityIndex] = -1;
-                _count--;
-                _denseData[_count] = default;
+                _denseEntities[denseIdx] = lastEntity;
+                _denseData[denseIdx] = _denseData[lastDenseIdx];
+                _sparse[lastEntity] = denseIdx;
             }
+
+            // The freed tail slot is a bitwise duplicate of the moved live component
+            // (or the already-reset removed one) — AutoReset here would corrupt
+            // reference fields shared with the live copy, so plain default is used.
+            _denseData[lastDenseIdx] = default;
+
+            _sparse[entityIndex] = -1;
+            _count = lastDenseIdx;
         }
 
         // Replace an existing component; the write is marked changed. The old value is
@@ -878,7 +1024,7 @@ namespace KenseiECS {
 
             var value = Get(srcEntityIndex);
             if (_autoCopy != null) {
-                _autoCopy(ref value);
+                _autoCopy.AutoCopy(ref value);
             }
 
             if (Has(dstEntityIndex)) {
@@ -886,7 +1032,7 @@ namespace KenseiECS {
                 // returned; without it the old value may share them with the source.
                 ref T slot = ref Modify(dstEntityIndex);
                 if (_autoCopy != null && _autoReset != null) {
-                    _autoReset(ref slot);
+                    _autoReset.AutoReset(ref slot);
                 }
                 slot = value;
                 var listOwner = _listOwner;
@@ -902,6 +1048,17 @@ namespace KenseiECS {
         // registered IComponentFormatter<T>.
         private static readonly bool IsBlittable = !RuntimeHelpers.IsReferenceOrContainsReferences<T>();
 
+        internal override int SavedCount() {
+            int saved = 0;
+            var entities = _denseEntities;
+            for (int i = 0; i < _count; i++) {
+                if (_world.HoldsComponent(entities[i], _typeIndex)) {
+                    saved++;
+                }
+            }
+            return saved;
+        }
+
         internal override void WriteComponents(System.IO.BinaryWriter writer, object formatter) {
             var typed = formatter as IComponentFormatter<T>;
             if (typed == null && !IsBlittable) {
@@ -911,6 +1068,9 @@ namespace KenseiECS {
             var entities = _denseEntities;
             var data = _denseData;
             for (int i = 0; i < _count; i++) {
+                if (!_world.HoldsComponent(entities[i], _typeIndex)) {
+                    continue;
+                }
                 writer.Write(entities[i]);
                 if (typed != null) {
                     typed.Write(writer, ref data[i]);
@@ -921,7 +1081,9 @@ namespace KenseiECS {
             }
         }
 
-        internal override void ReadComponent(System.IO.BinaryReader reader, int entityIndex, object formatter) {
+        // generation is the generation of the entity the snapshot restored into the slot, 0 when it
+        // restored none there (a malformed stream; the component is added as before).
+        internal override void ReadComponent(System.IO.BinaryReader reader, int entityIndex, object formatter, int generation) {
             var typed = formatter as IComponentFormatter<T>;
             if (typed == null && !IsBlittable) {
                 ThrowNoFormatter();
@@ -943,7 +1105,39 @@ namespace KenseiECS {
                     read += n;
                 }
             }
+
+            if (generation != 0) {
+                // Pool and filter listeners run during Load. One of a component restored before may
+                // have destroyed the entity, and put an entity of its own into the slot: the rest of
+                // the restored entity's components are dropped then, as CreateEntity and CopyEntity
+                // drop them, instead of landing on the freed slot or on that other entity.
+                if (!_world.IsAlive(new Entity(entityIndex, generation))) {
+                    return;
+                }
+                // Or it has added this component already (a listener that derives one component from
+                // another, in a world wired like the saved one): the stored value is the one to restore.
+                // The entity's mask tells, not the pool: a component an interrupted DestroyEntity left
+                // in the pool belongs to no entity (Load refuses such a world, and Add throws for it).
+                if (_world.HasComponentBit(entityIndex, _typeIndex)) {
+                    RestoreOver(entityIndex, value);
+                    return;
+                }
+            }
             Add(entityIndex, value);
+        }
+
+        // Replace a component a listener added during Load with the value from the snapshot, which
+        // shares nothing with it: the old value is reset as a Remove would reset it (a pooled list
+        // goes back through its owner). The write is marked changed; no listener is told.
+        private void RestoreOver(int entityIndex, T value) {
+            ref T slot = ref Modify(entityIndex);
+            var listOwner = _listOwner;
+            if (listOwner != null) {
+                listOwner.Replace(ref slot, ref value, PoolId, entityIndex);
+            } else if (_autoReset != null) {
+                _autoReset.AutoReset(ref slot);
+            }
+            slot = value;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -954,15 +1148,16 @@ namespace KenseiECS {
 
         // Does not notify World — only World.Clear calls this, and it resets
         // masks, counts and filters itself.
+        // An AutoReset that throws does not stop the clear: every component is reset and dropped, then
+        // the first exception leaves (World.Clear finishes the other pools before it rethrows).
         internal override void Clear() {
             var entities = _denseEntities;
             for (int i = 0; i < _count; i++) {
                 _sparse[entities[i]] = -1;
             }
+            Exception failed = null;
             if (_autoReset != null) {
-                for (int i = 0; i < _count; i++) {
-                    _autoReset(ref _denseData[i]);
-                }
+                failed = ResetEach();
             }
             Array.Clear(_denseData, 0, _count);
             _count = 0;
@@ -973,6 +1168,23 @@ namespace KenseiECS {
                     _frames[i].Done = true;
                 }
             }
+            if (failed != null) {
+                ExceptionDispatchInfo.Capture(failed).Throw();
+            }
+        }
+
+        // AutoReset of every component, for Clear: the first exception, or null.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private Exception ResetEach() {
+            Exception first = null;
+            for (int i = 0; i < _count; i++) {
+                try {
+                    _autoReset.AutoReset(ref _denseData[i]);
+                } catch (Exception e) {
+                    first ??= e;
+                }
+            }
+            return first;
         }
 
 #if KENSEI_DEBUG

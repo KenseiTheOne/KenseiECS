@@ -1,5 +1,5 @@
 // Minimal UnityEngine surface for compiling KenseiECS/Unity/EcsBootstrap.cs outside Unity.
-// EcsBootstrap uses only MonoBehaviour, [DisallowMultipleComponent] and [SerializeField]; Unity
+// EcsBootstrap uses only MonoBehaviour, Debug.LogError, [DisallowMultipleComponent] and [SerializeField]; Unity
 // sends Awake/Start/Update/FixedUpdate/LateUpdate/OnDestroy, which UnityLoop below does through
 // reflection, logging and swallowing an exception per message the way the engine does.
 using System;
@@ -15,6 +15,14 @@ namespace UnityEngine {
     }
 
     public class MonoBehaviour : Behaviour { }
+
+    // EcsBootstrap reports a subclass method that replaces one of its Unity messages, and a missing
+    // world, through Debug.LogError (since 2.5.0). The stub writes to stderr, as the Console would show it.
+    public static class Debug {
+        public static void LogError(object message, Object context) {
+            Console.Error.WriteLine("Debug.LogError: " + message);
+        }
+    }
 
     [AttributeUsage(AttributeTargets.Field)]
     public sealed class SerializeField : Attribute { }

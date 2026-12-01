@@ -47,6 +47,8 @@ The `KenseiDebug` flag builds with `KENSEI_DEBUG` and additionally covers the de
 
 ::: tip Generator tests
 The source generator has its own test project: `dotnet test KenseiECS.Generators.Tests -c Release`. CI runs it too.
+
+The generator DLL in the package (`KenseiECS/Plugins/KenseiECS.Generators.dll`) is committed. After a change in `KenseiECS.Generators/`, or after the `version` in `KenseiECS/package.json` changes (the generator carries that version), rebuild it into the package with `dotnet build KenseiECS.Generators -c Release -p:UpdatePackage=true` and commit the DLL. The `PackagedDll_*` tests and `GeneratorAssemblyVersion_IsThePackageVersion` fail while the packaged DLL is behind.
 :::
 
 ## Running the docs locally

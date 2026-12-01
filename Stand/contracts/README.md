@@ -67,6 +67,17 @@ Python 3.9+ for `--selftest`. Nothing outside the repository is referenced.
    entity took; dropped by `World.Clear` (a WeakReference probe with a control); a no-op on a destroyed world;
    accepted while the entity's own `DestroyEntity` runs). Each probe prints one line, and its repro prints the
    same line.
+   The findings of the review of the core of 2.4.0 (`src/DiagnosticsReview240.cs`, catalog entries RV1-RV7; the API
+   they use exists since 2.1.1, so they run on every tree): a handle that was dead at `Save` after `Load` and a new
+   entity in its slot (`snapshot/...`); `Load` with a pool listener that destroys the restored entity, or derives a
+   component the snapshot also holds (`load/...`); a filter or world listener, or `AutoReset`, that throws in the
+   middle of an `Add` or `Remove` (`throw/...`: the filters, the entity without components, the owning group); a
+   listener that undoes the change the listeners after it are still told about (`undo/...`); `ChangedSince` across the
+   wrap of the world's change counter, which the probe puts two writes before `int.MaxValue` by reflection
+   (`change-version/wrap`); a listener that records commands into a `CommandBuffer` during its `Playback`
+   (`playback/...`); the OneFrame cleanup of a `Run` whose system and cleanup both throw (`run/...`). Each claim
+   quotes the sentence of the documents it rests on; where only the documents of 2.5.0 write it (`since 2.5.0`:
+   `Load` and listeners, the removal side of an undoing listener, `Playback`), a violation on 2.4.0 and older is a question.
 7. **Repros.** Every defect and question gets a C# class (`repro/`, `repro/questions/`).
    `Stand.Contracts.Repro` compiles them against the same tree and define, runs them and compares
    their output with what the stand saw (`repro-check.json`).
@@ -176,13 +187,17 @@ review (`nov-reserve-after-destroy`, `nov-firstgrowth-last`, `nov-copy-dead-leak
 keep the new probes honest (`nov-clear-resets-firstgrowth`, `nov-reserve-drops-entities`). Where 2.3.0 rewrote the code
 (the growth report of pools and filters, `World.OnStorageGrown`, the entity slots in `CreateEntity`), the mutant stops at
 2.2.2 (`Until: 2.2.2`) and a `-230` twin cut against the 2.3.0 code takes over (`mut-filter-debugname-230`,
-`nov-pool-owner-const-230`, `nov-firstgrowth-last-230`, `mut-create-after-destroy-230`). The 2.3.0 promises have
+`nov-pool-owner-const-230`, `nov-firstgrowth-last-230`, `mut-create-after-destroy-230`; 2.4.0 rewrote the lines around
+the slot claim of `CreateEntityInternal` once more, so that one stops at 2.3.1 and `mut-create-after-destroy-240` takes over). The 2.3.0 promises have
 mutants of their own (`Since: 2.3.0`): `nov-reserve-inc-largest-230`, `nov-reserve-any-largest-230`,
 `nov-reserve-no-cap-230`, `nov-reserve-created-after-230`, `nov-reserve-obsolete-cap-230` for the reserve from the
 types; `nov-unsub-immediate-230`, `nov-unsub-every-run-230`, `nov-unsub-phase-skipped-230`,
 `nov-unsub-nexttick-skips-230`, `nov-unsub-reused-slot-230`, `nov-unsub-clear-keeps-230` (`nov-unsub-phase-skipped-230`
 stops at 2.3.0: its twin `nov-unsub-phase-skipped-231` is cut for the 2.3.1 `SystemsRunner.Run`), and under `KENSEI_DEBUG`
-`nov-unsub-destroyed-world-230` and `nov-unsub-dying-throws-230` for `UnsubscribeLater`. A patch
+`nov-unsub-destroyed-world-230` and `nov-unsub-dying-throws-230` for `UnsubscribeLater`. The fixes made after 2.4.0
+for RV1-RV7 are rolled back by mutants of their own (`Since: 2.5.0`): `mut-snapshot-no-free-slots`,
+`mut-load-listener-blind`, `mut-throw-no-settle`, `mut-autoreset-leaves-group`, `mut-notify-after-undo`,
+`mut-changed-since-plain-compare`, `mut-playback-fixed-resolved`, `mut-cleanup-stops-at-throw`. The same release rewrote the lines of `CopyEntity` after its checks (the component count of the source, the world notification of the copy), so `nov-copy-dead-leaks-entity` stops at 2.4.0 and `nov-copy-dead-leaks-entity-250` takes over. `NextTick` and `ExitRun` changed as well, so `nov-unsub-every-run-230` and `nov-unsub-nexttick-skips-230` stop at 2.4.0 and their `-250` twins take over. 2.5.0 also ends `World.Clear` differently (an `AutoReset` that throws no longer stops it), so `nov-unsub-clear-keeps-230` stops at 2.4.0 and `nov-unsub-clear-keeps-250` takes over. A patch
 starts with a header (`Mutant`, `Kind`, `Class`, `Configs`, `Since`, `Until`, `Version-note`, `Expect` or `Removes`, `Why`, `Not-<cfg>`),
 then a unified diff against the folder that holds `KenseiECS/` (`patch -p1` or `git apply`). `Expect:`
 conditions: `known <ID> found|documented`, `defect <id prefix> [repro-verified]`, `question <id prefix>`,

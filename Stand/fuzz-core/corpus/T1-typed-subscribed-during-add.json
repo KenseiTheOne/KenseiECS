@@ -1,0 +1,138 @@
+{
+  "CorpusId": "T1-typed-subscribed-during-add",
+  "Family": "T1",
+  "Rule": "N-missing:typed-added",
+  "Configs": [
+    "rel",
+    "dbg"
+  ],
+  "Note": "A filter listener subscribes a typed listener of A while A is being added, on a pool that has no typed listener but belongs to an owning group. The listener subscribed after the component was stored and gets no OnAdded for it (2.5.0: for any pool; 2.2.2 to 2.4.0: for a pool without typed listeners; up to 2.2.1 a pool in a group told it). The model claimed the OnAdded on every version until it followed those documents: the entry must pass on every tree (a regression scenario, no defect family).",
+  "FoundOn": "wt-dbg (2.5.0 candidate) and v2.4.0, seed 20600955, N-missing:typed-added@add[top]{listeners-changed:typed}; a debug-build scenario (the generator makes other scenarios for a release build), the minimal one fails the same way in release",
+  "Format": 1,
+  "Seed": 20600955,
+  "Layout": "wideB",
+  "RecTyped": false,
+  "RecFilters": false,
+  "RecWorld": false,
+  "Group": false,
+  "Uncapped": false,
+  "Origin": "random (shrunk 70->5 ops)",
+  "Listeners": [
+    {
+      "Lid": 1,
+      "Kind": "typed",
+      "T": "A",
+      "Rules": [
+        {
+          "On": "added",
+          "Max": 1,
+          "Do": [
+            {
+              "A": "copy",
+              "Who": "self",
+              "Id": 0,
+              "P": 0,
+              "M": -1,
+              "Slot": 0,
+              "G": false,
+              "Lid": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "Lid": 2,
+      "Kind": "filter",
+      "F": "f1",
+      "Rules": [
+        {
+          "On": "enter",
+          "Max": 1,
+          "Do": [
+            {
+              "A": "listen",
+              "Id": 0,
+              "P": 0,
+              "M": -1,
+              "Slot": 0,
+              "G": false,
+              "Lid": 1
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "Ops": [
+    {
+      "K": "filter",
+      "Id": 0,
+      "P": 0,
+      "M": -1,
+      "F": "f1",
+      "Inc": [
+        "A"
+      ],
+      "Exc": [],
+      "Any": [],
+      "Lid": 0,
+      "Slot": 0,
+      "Stale": false,
+      "N1": 0,
+      "N2": 0
+    },
+    {
+      "K": "listen",
+      "Id": 0,
+      "P": 0,
+      "M": -1,
+      "Lid": 2,
+      "Slot": 0,
+      "Stale": false,
+      "N1": 0,
+      "N2": 0
+    },
+    {
+      "K": "create",
+      "T": "K",
+      "Id": 8,
+      "P": 4,
+      "M": -1,
+      "Lid": 0,
+      "Slot": 0,
+      "Stale": false,
+      "Name": "e3",
+      "N1": 0,
+      "N2": 0
+    },
+    {
+      "K": "group",
+      "Id": 0,
+      "P": 0,
+      "M": -1,
+      "Inc": [
+        "A",
+        "K"
+      ],
+      "Lid": 0,
+      "Slot": 0,
+      "Stale": false,
+      "N1": 0,
+      "N2": 0
+    },
+    {
+      "K": "add",
+      "E": "e3",
+      "T": "A",
+      "Id": 13,
+      "P": 8,
+      "M": -1,
+      "Lid": 0,
+      "Slot": 0,
+      "Stale": false,
+      "N1": 0,
+      "N2": 0
+    }
+  ]
+}

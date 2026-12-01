@@ -8,7 +8,7 @@ namespace Docs.Snippets.Reference.Migration.Kensei {
     public struct Position : IComponent { public float X, Y; }
     public struct Velocity : IComponent { public float X, Y; }
     public struct Health : IComponent { public float Value; }
-    public struct DamageEvent : IComponent { public float Value; }
+    public struct Hit { public float Damage; }
 
     sealed class Snippets {
         private World world;
@@ -31,8 +31,8 @@ namespace Docs.Snippets.Reference.Migration.Kensei {
                 foreach (int t in _targets) {
                     if (Hits(e, t)) {
                         _buffer.DestroyEntity(world.GetEntity(e));
-                        // Set, not Add: another projectile may hit the same target this frame
-                        _buffer.Set(world.GetEntity(t), new DamageEvent { Value = 10 });
+                        // every projectile that hits this target in the frame adds its own Hit
+                        world.AddEvent(world.GetEntity(t), new Hit { Damage = 10 });
                         break;
                     }
                 }

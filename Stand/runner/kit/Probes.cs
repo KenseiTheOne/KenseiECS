@@ -443,6 +443,113 @@ namespace Stand.Runner.Kit {
         public void Destroy(World world) => DoDestroy(world);
     }
 
+    /// <summary>
+    /// SystemsRunner.Destroy when the Destroy of systems throws, on three trees: one root system throws; the only
+    /// system of a nested runner throws; several throw, inside and outside a nested runner. Since 2.5.0 every
+    /// system is destroyed (in reverse order, nested runners system by system), every runner is left uninitialized
+    /// so the next Init initializes them all again, and the exception is rethrown as is, or, when several were thrown,
+    /// as one flat AggregateException in the order they were thrown. Only the 2.1.1 API is used.
+    /// </summary>
+    public static class DestroyThrows {
+        public static readonly string[] Layouts = { "root-system-throws", "nested-system-throws", "several-throw" };
+
+        public static string Tree(int layout) {
+            switch (layout) {
+                case 0: return "root[group[s1], s2 throws]";
+                case 1: return "root[s1, group[s2 throws]]";
+                default: return "root[s1, group[s2 throws, s3 throws], s4 throws]";
+            }
+        }
+
+        /// <summary> Null when Destroy behaves as documented since 2.5.0, otherwise what broke. </summary>
+        public static string Check(int layout) {
+            var world = new World();
+            var j = new Journal();
+            var root = new SystemsRunner(world);
+            var group = new SystemsRunner(world);
+            InitDestroy Make(string label, bool throws) => new InitDestroy(label, j) { ThrowOnDestroy = throws };
+            string destroyed, initialized, thrownInOrder;
+            switch (layout) {
+                case 0:
+                    group.Add(Make("s1", false));
+                    root.Add(group);
+                    root.Add(Make("s2", true));
+                    destroyed = "destroy:s2 destroy:s1";
+                    initialized = "init:s1 init:s2";
+                    thrownInOrder = "destroy failed: s2";
+                    break;
+                case 1:
+                    root.Add(Make("s1", false));
+                    group.Add(Make("s2", true));
+                    root.Add(group);
+                    destroyed = "destroy:s2 destroy:s1";
+                    initialized = "init:s1 init:s2";
+                    thrownInOrder = "destroy failed: s2";
+                    break;
+                default:
+                    root.Add(Make("s1", false));
+                    group.Add(Make("s2", true));
+                    group.Add(Make("s3", true));
+                    root.Add(group);
+                    root.Add(Make("s4", true));
+                    destroyed = "destroy:s4 destroy:s3 destroy:s2 destroy:s1";
+                    initialized = "init:s1 init:s2 init:s3 init:s4";
+                    thrownInOrder = "Agg[destroy failed: s4, destroy failed: s3, destroy failed: s2]";
+                    break;
+            }
+            root.Init();
+            j.Begin();
+            j.DestroyThrowsArmed = true;
+            var thrown = Journal.Catch(() => root.Destroy());
+            j.DestroyThrowsArmed = false;
+            var errors = j.StepDestroyErrors();
+            var problems = new List<string>();
+            string log = j.ExpectLog(destroyed);
+            if (log != null) {
+                problems.Add("not every system was destroyed once, in reverse order (" + log + ")");
+            }
+            if (group.IsInitialized) {
+                problems.Add("the nested runner is still initialized");
+            }
+            if (root.IsInitialized) {
+                problems.Add("the root is still initialized");
+            }
+            string structure = Journal.Structure(thrown);
+            if (structure != thrownInOrder || !SameInstances(thrown, errors)) {
+                problems.Add("Destroy threw " + structure + (thrown != null && !(thrown is AggregateException) ? " (" + thrown.GetType().Name + ")" : "") +
+                             ", expected " + (thrownInOrder.StartsWith("Agg[", StringComparison.Ordinal)
+                                 ? "one flat AggregateException of the thrown exceptions in the order they were thrown: " + thrownInOrder
+                                 : "the exception of the Destroy rethrown as is: " + thrownInOrder));
+            }
+            j.Begin();
+            var reinit = Journal.Catch(() => root.Init());
+            string again = j.ExpectLog(initialized);
+            if (reinit != null || again != null) {
+                problems.Add("the next Init does not initialize every system again (" + (again ?? "log as expected") +
+                             (reinit != null ? ", threw " + Journal.Describe(reinit) : "") + ")");
+            }
+            return problems.Count == 0 ? null : Tree(layout) + ": " + string.Join("; ", problems);
+        }
+
+        // The thrown exception is the one Destroy exception itself, or an AggregateException of exactly those
+        // instances in the order they were thrown.
+        private static bool SameInstances(Exception thrown, List<Exception> errors) {
+            if (errors.Count == 1) {
+                return ReferenceEquals(thrown, errors[0]);
+            }
+            var aggregate = thrown as AggregateException;
+            if (aggregate == null || aggregate.InnerExceptions.Count != errors.Count) {
+                return false;
+            }
+            for (int i = 0; i < errors.Count; i++) {
+                if (!ReferenceEquals(aggregate.InnerExceptions[i], errors[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
     public static class Probes {
         public const int I = 1;
         public const int R = 2;

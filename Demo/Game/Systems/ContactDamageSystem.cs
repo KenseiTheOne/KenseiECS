@@ -2,7 +2,8 @@ namespace KenseiECS.Demo {
     /// <summary>
     /// Enemies touching the player deal contact damage, followed by a short
     /// invulnerability window; touching enemies are shoved back with a zero-damage Hit.
-    /// Ends the run when HP reaches zero (unless HordeGame.GodMode).
+    /// Ends the run when HP reaches zero (unless HordeGame.GodMode): sets Status to GameOver
+    /// for the host and tags the player Dead for the systems.
     /// Shows: singletons (Player, GameState) read and written by ref, grid queries,
     /// a Hit event used purely as a knockback carrier.
     /// </summary>
@@ -11,6 +12,7 @@ namespace KenseiECS.Demo {
         [Pool] private ComponentPool<Player> _players;
         [Pool] private ComponentPool<Position> _positions;
         [Pool] private ComponentPool<Enemy> _enemies;
+        [Pool] private ComponentPool<Dead> _dead;
         [Shared] private SpatialGrid _grid;
         [Shared] private GameConfig _config;
 
@@ -67,6 +69,7 @@ namespace KenseiECS.Demo {
                         } else {
                             player.Hp = 0f;
                             state.Status = GameStatus.GameOver;
+                            _dead.Add(e, new Dead());
                         }
                     }
                 }

@@ -1,0 +1,17 @@
+Mutant: kecs015-event-silent-250
+Kind: bug
+Since: 2.5.0
+Version-note: KECS015 covers field-like events from 2.5.0
+Expect: R-MISSING-WARNING
+Why: Rollback of a 2.5.0 diagnostic: [field: Pool] on a field-like event is left out without the warning KECS015 again, so the attribute does nothing with nothing said (guide 2.5.0: 'The same holds for [field: Pool] on a field-like event (warning KECS015)').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -233,5 +233,4 @@
+                         _context.ReportDiagnostic(Diagnostic.Create(StaticField, field.Locations[0], field.Name, attribute));
+                     }
+                 }
+-                ReportEventBackingFields(symbol);
+             }
+ 

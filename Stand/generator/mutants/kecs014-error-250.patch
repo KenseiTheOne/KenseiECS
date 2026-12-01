@@ -1,0 +1,16 @@
+Mutant: kecs014-error-250
+Kind: bug
+Since: 2.5.0
+Version-note: KECS014 exists from 2.5.0
+Expect: R-KECS-SEVERITY
+Why: Wrong severity: KECS014 is reported as an error, so a program with a static marked field no longer builds (guide 2.5.0, Diagnostics: 'KECS001 to KECS012 and KECS017 to KECS019 are errors. KECS013 to KECS016 are warnings: the code compiles').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -113,4 +113,4 @@
+             "KECS014", "Injected field must not be static",
+             "Field '{0}' is marked [{1}] but is static, so it is not injected and stays null: the generated Init fills the fields of the system instance; remove the static modifier",
+-            "KenseiECS", DiagnosticSeverity.Warning, true);
++            "KenseiECS", DiagnosticSeverity.Error, true);
+ 

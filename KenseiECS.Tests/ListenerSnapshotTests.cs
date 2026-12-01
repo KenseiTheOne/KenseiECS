@@ -80,8 +80,11 @@ namespace KenseiECS.Tests {
             Assert.That(typed.Added, Is.Empty, "a listener unsubscribed before the OnAdded dispatch must not get it");
         }
 
+        // A listener hears the changes that happen after it subscribed: up to 2.4.0 this listener got
+        // the OnAdded of the Add in progress, because the pool already had a typed listener (and did
+        // not without one; V250PreCommitFixTests covers every kind of pool).
         [Test]
-        public void Add_FilterListenerSubscribesTypedListener_ItGetsThisOnAdded() {
+        public void Add_FilterListenerSubscribesTypedListener_ItGetsTheNextOnAdded() {
             var world = new World();
             var pool = world.Pool<LsA>();
             var first = new Typed();
@@ -93,7 +96,10 @@ namespace KenseiECS.Tests {
             world.Add(e, new LsA());
 
             Assert.That(first.Added, Is.EqualTo(new[] { e.Index }));
-            Assert.That(late.Added, Is.EqualTo(new[] { e.Index }), "a listener subscribed before the OnAdded dispatch must get it");
+            Assert.That(late.Added, Is.Empty, "it subscribed after the component was stored");
+
+            var next = world.CreateEntity(new LsA());
+            Assert.That(late.Added, Is.EqualTo(new[] { next.Index }), "the next Add is news to it");
         }
 
         [Test]
@@ -175,8 +181,11 @@ namespace KenseiECS.Tests {
             Assert.That(late.Added, Is.EqualTo(new[] { b.Index }));
         }
 
+        // A world listener hears the changes that happen after it subscribed. Up to 2.4.0 one that a
+        // filter listener subscribed while the filters were being updated got the change in progress,
+        // and could hear it twice when the filter listener also undid and redid it.
         [Test]
-        public void Add_FilterListenerSubscribesFirstWorldListener_ItGetsTheAddition() {
+        public void Add_FilterListenerSubscribesFirstWorldListener_ItIsNotToldOfTheAdditionInProgress() {
             var world = new World();
             var late = new Events();
             world.Filter().Inc<LsA>().End().AddListener(new OnFilter { Enter = Once(_ => world.AddEventListener(late)) });
@@ -184,11 +193,13 @@ namespace KenseiECS.Tests {
 
             world.Add(e, new LsA());
 
-            Assert.That(late.Log, Is.EqualTo(new[] { "+LsA" + e.Index }));
+            Assert.That(late.Log, Is.Empty, "the component was added before the listener subscribed");
+            world.Remove<LsA>(e);
+            Assert.That(late.Log, Is.EqualTo(new[] { "-LsA" + e.Index }), "it hears the changes after it subscribed");
         }
 
         [Test]
-        public void Remove_FilterListenerSubscribesFirstWorldListener_ItGetsTheRemoval() {
+        public void Remove_FilterListenerSubscribesFirstWorldListener_ItIsNotToldOfTheRemovalInProgress() {
             var world = new World();
             var late = new Events();
             world.Filter().Inc<LsA>().End().AddListener(new OnFilter { Leave = Once(_ => world.AddEventListener(late)) });
@@ -197,11 +208,11 @@ namespace KenseiECS.Tests {
 
             world.Remove<LsA>(e);
 
-            Assert.That(late.Log, Is.EqualTo(new[] { "-LsA" + e.Index }), "like an addition, a removal reaches a world listener its filter listeners subscribed");
+            Assert.That(late.Log, Is.Empty, "the component was removed before the listener subscribed");
         }
 
         [Test]
-        public void Remove_FilterListenerSubscribesWorldListenerNextToAnother_ItGetsTheRemoval() {
+        public void Remove_FilterListenerSubscribesWorldListenerNextToAnother_ItIsNotToldOfTheRemovalInProgress() {
             var world = new World();
             world.AddEventListener(new Events());
             var late = new Events();
@@ -211,7 +222,7 @@ namespace KenseiECS.Tests {
 
             world.Remove<LsA>(e);
 
-            Assert.That(late.Log, Is.EqualTo(new[] { "-LsA" + e.Index }));
+            Assert.That(late.Log, Is.Empty, "the component was removed before the listener subscribed");
         }
 
         [Test]
@@ -255,7 +266,7 @@ namespace KenseiECS.Tests {
         }
 
         [Test]
-        public void DestroyEntity_FilterListenerSubscribesFirstWorldListener_ItGetsThatRemoval() {
+        public void DestroyEntity_FilterListenerSubscribesFirstWorldListener_ItHearsTheRemovalsAfterIt() {
             var world = new World();
             var late = new Events();
             world.Filter().Inc<LsA>().End().AddListener(new OnFilter { Leave = Once(_ => world.AddEventListener(late)) });
@@ -264,7 +275,8 @@ namespace KenseiECS.Tests {
 
             world.DestroyEntity(e);
 
-            Assert.That(late.Log, Does.Contain("-LsA" + e.Index), "the removal whose filter listener subscribed it is reported, as in a plain Remove");
+            Assert.That(late.Log, Has.None.EqualTo("-LsA" + e.Index), "LsA was removed before the listener subscribed");
+            Assert.That(late.Log, Does.Contain("-LsB" + e.Index), "the destroy's removals after it reach it");
         }
     }
 }

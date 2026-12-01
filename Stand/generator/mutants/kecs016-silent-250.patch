@@ -1,0 +1,17 @@
+Mutant: kecs016-silent-250
+Kind: bug
+Since: 2.5.0
+Version-note: KECS016 exists from 2.5.0
+Expect: R-MISSING-WARNING
+Why: Rollback of a 2.5.0 diagnostic: a field with two kinds of injection attribute ([Pool] [Shared]) gets the first one applied and the other dropped without the warning KECS016 (guide 2.5.0: 'the first in that order is applied and the other is reported').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -1008,6 +1008,4 @@
+                     if (applied == null) {
+                         applied = kind;
+-                    } else {
+-                        context.ReportDiagnostic(Diagnostic.Create(ConflictingAttributes, field.Locations[0], field.Name, applied, kind));
+                     }
+                 }

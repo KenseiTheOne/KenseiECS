@@ -35,7 +35,8 @@ namespace KenseiECS.Demo {
     /// frame with the elapsed time and movement input, then draws RenderBuffer.
     ///
     /// Two named phases hang off one root SystemsRunner:
-    ///   "sim"    — gameplay; runs only while Status == Playing
+    ///   "sim"    — gameplay, in the inline group "gameplay" that the host switches off
+    ///              (SetActive) on the level-up screen and at game over
     ///   "render" — fills the sprite buffer; runs every Tick, also while paused
     /// </summary>
     public sealed class HordeGame {
@@ -50,6 +51,7 @@ namespace KenseiECS.Demo {
         private readonly GameRandom _rng;
         private readonly SystemsRunner _root;
         private readonly SystemsRunner _sim;
+        private readonly SystemsRunner _gameplay;
         private readonly SystemsRunner _renderPhase;
         private readonly ContactDamageSystem _contact;
         private readonly int _seed;
@@ -81,9 +83,9 @@ namespace KenseiECS.Demo {
             _contact = new ContactDamageSystem();
 
             // #region runner
-            // Gameplay phase. Order matters: producers of events run before consumers,
+            // Gameplay systems. Order matters: producers of events run before consumers,
             // and the OneFrame types are removed after the last system.
-            _sim = new SystemsRunner(_world)
+            _gameplay = new SystemsRunner(_world)
                 .Add(new ClockSystem(), "clock")
                 .Add(new PlayerMoveSystem(), "player-move")
                 .Add(new WaveSpawnSystem(), "spawner")
@@ -106,6 +108,11 @@ namespace KenseiECS.Demo {
                 .OneFrame<Died>()
                 .OneFrame<XpGained>();
                 // #endregion one-frame
+
+            // The sim phase holds them as one inline group. The game pauses by switching the
+            // group off (see SyncPause); the phase's own switch is left to the inspector.
+            _sim = new SystemsRunner(_world)
+                .AddGroup("gameplay", _gameplay);
 
             // Presentation phase, in draw order.
             _renderPhase = new SystemsRunner(_world)
@@ -154,16 +161,32 @@ namespace KenseiECS.Demo {
             input.Y = inputY;
             _world.GetSingleton<GameState>().Dt = dt;
 
-            if (dt > 0f && _world.GetSingleton<GameState>().Status == GameStatus.Playing) {
-                _world.NextTick();   // only a root Run() ticks; phases are driven directly
-                _grid.Clear();
-                _sim.Run();
+            if (dt > 0f) {
+                // A paused frame is not a simulation frame: the tick (steer alternates on its
+                // parity) and the grid stay as the last played frame left them, so a run does
+                // not depend on how long a level-up screen was open.
+                if (_gameplay.IsEnabled) {
+                    _world.NextTick();   // only a root Run() ticks; phases are driven directly
+                    _grid.Clear();
+                }
+                _sim.Run();          // runs nothing while the gameplay group is switched off
+                SyncPause();
             }
 
             RenderFrame();
             // #endregion tick
             _frameMs = (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
         }
+
+        // #region pause
+        // The level-up screen and game over pause the run. Pausing a whole phase is the
+        // runner's job: the gameplay group is switched off with SetActive, and no system
+        // checks Status. Called after everything that can change Status: a sim run
+        // (level-up, death), ChooseUpgrade and Restart.
+        private void SyncPause() {
+            _gameplay.SetActive(_world.GetSingleton<GameState>().Status == GameStatus.Playing);
+        }
+        // #endregion pause
 
         private void RenderFrame() {
             var p = _world.Get<Position>(_world.GetSingletonEntity<Player>());
@@ -232,6 +255,7 @@ namespace KenseiECS.Demo {
             Upgrades.Apply(_world, _config, id);
             state.PendingLevels--;
             Upgrades.OfferNext(_world, _config, _rng, ref state);
+            SyncPause();
         }
 
         public void Restart() {
@@ -263,6 +287,7 @@ namespace KenseiECS.Demo {
             _world.Add(player, new BoltWeapon { Cooldown = 0.5f, Damage = 12f, Count = 1 });
             _world.SetName(player, "Player");
 
+            SyncPause();
             RenderFrame();
         }
 
@@ -283,7 +308,7 @@ namespace KenseiECS.Demo {
                 _root.SetActive(name, active);
                 return true;
             }
-            return SetActiveIn(_sim, name, active) || SetActiveIn(_renderPhase, name, active);
+            return SetActiveIn(_gameplay, name, active) || SetActiveIn(_renderPhase, name, active);
         }
 
         private static bool SetActiveIn(SystemsRunner runner, string name, bool active) {
@@ -339,14 +364,15 @@ namespace KenseiECS.Demo {
 
             sb.Append(",\"systems\":[");
             first = true;
-            AppendSystems(sb, _sim, "sim", ref first);
-            AppendSystems(sb, _renderPhase, "render", ref first);
+            AppendSystems(sb, _gameplay, _sim.IsEnabled, "sim", ref first);
+            AppendSystems(sb, _renderPhase, _renderPhase.IsEnabled, "render", ref first);
             sb.Append("]}");
             return sb.ToString();
         }
 
-        private static void AppendSystems(StringBuilder sb, SystemsRunner runner, string phase, ref bool first) {
-            bool phaseActive = runner.IsEnabled;
+        // phaseActive is the phase's own switch (the inspector's), not the pause: the systems of a
+        // paused game still show as enabled.
+        private static void AppendSystems(StringBuilder sb, SystemsRunner runner, bool phaseActive, string phase, ref bool first) {
             for (int i = 0; i < runner.SystemCount; i++) {
                 var info = runner.GetSystemInfo(i);
                 if (!first) {

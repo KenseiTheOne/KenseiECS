@@ -57,7 +57,27 @@
         }
       ],
       "since": "2.2.2",
-      "version_note": "the 2.2.2 CopyEntity; nov-copy-dead-leaks-entity is the same mutant for 2.2.1 and older"
+      "version_note": "the CopyEntity of 2.2.2 to 2.4.0 (2.5.0 rewrote the lines after the checks, nov-copy-dead-leaks-entity-250 is the same mutant there); nov-copy-dead-leaks-entity is the same mutant for 2.2.1 and older",
+      "until": "2.4.0"
+    },
+    {
+      "name": "nov-copy-dead-leaks-entity-250",
+      "kind": "bug",
+      "configs": [
+        "rel",
+        "dbg"
+      ],
+      "origin": "completeness critique: side effect before the check (G1 class); cut against the CopyEntity of 2.5.0",
+      "what": "CopyEntity creates the copy before checking the source: a dead source leaks an alive entity without components",
+      "expect": "R-alive-empty@copy with fact copy-src-dead, not N3 (N3 copies an alive source inside the removal of its last component)",
+      "match": [
+        {
+          "rule": "R-alive-empty",
+          "fact": "copy-src-dead"
+        }
+      ],
+      "since": "2.5.0",
+      "version_note": "the CopyEntity of 2.5.0 (it tells pending removals of the next slot first, checks the source's component count and has a separate path with world listeners; the mutant claims the slot early on the path without them); nov-copy-dead-leaks-entity-222 is the same mutant for 2.2.2 to 2.4.0, nov-copy-dead-leaks-entity for 2.2.1 and older"
     },
     {
       "name": "nov-playback-no-alive-check",
@@ -172,7 +192,34 @@
         }
       ],
       "since": "2.2.2",
-      "version_note": "the 2.2.2 Add, which runs in a frame; rev-add-stale-ref is the same mutant for 2.2.1 and older"
+      "version_note": "the Add of 2.2.2 to 2.4.0, which runs in a frame; rev-add-stale-ref is the same mutant for 2.2.1 and older, rev-add-stale-ref-250 for 2.5.0",
+      "until": "2.4.0"
+    },
+    {
+      "name": "rev-add-stale-ref-250",
+      "kind": "bug",
+      "configs": [
+        "rel",
+        "dbg"
+      ],
+      "origin": "revert of a 2.1.1 fix (ComponentPool.Add re-reads the dense index before each OnAdded); cut against the final 2.2.2 code",
+      "what": "Add's typed OnAdded dispatch keeps the dense index it started with: a component a listener removed still gets OnAdded with a ref to a stale slot",
+      "expect": "N-extra:typed-added or N-payload with fact add-gone, not W3 (W3 needs a new entity in the slot)",
+      "match": [
+        {
+          "rule": "N-extra:typed-added",
+          "fact": "add-gone"
+        },
+        {
+          "rule": "R-cb-free-slot",
+          "fact": "add-gone"
+        },
+        {
+          "rule": "N-payload:typed-added"
+        }
+      ],
+      "since": "2.5.0",
+      "version_note": "the Add of 2.5.0 (the lines before the loop changed); rev-add-stale-ref-222 is the same mutant for 2.2.2 to 2.4.0"
     },
     {
       "name": "rev-remove-restarts-dispatch",
@@ -258,7 +305,36 @@
           "rule": "N-order:world-compAdded",
           "fact": "listeners-changed:world"
         }
-      ]
+      ],
+      "until": "2.4.0",
+      "version_note": "the dispatch loop of 2.4.0 and older; 2.5.0 rewrote it (the dispatch ends at a listener that undoes the change), nov-world-compadded-live-array-250 is the same mutant there"
+    },
+    {
+      "name": "nov-world-compadded-live-array-250",
+      "kind": "bug",
+      "configs": [
+        "rel",
+        "dbg"
+      ],
+      "origin": "completeness critique (M2): listener reentrancy, new place IWorldEventListener.OnComponentAdded; the code after 2.4.0, where the dispatch ends at a listener that undoes the change (on older trees the patch does not apply: n/a)",
+      "what": "The OnComponentAdded dispatch walks the live listener array instead of the one captured at its start: a listener that unsubscribes itself makes the next one miss the event, one subscribed during the dispatch gets it at once",
+      "expect": "N-missing or N-extra:world-compAdded with fact listeners-changed:world (a world listener changed the listener set during the dispatch)",
+      "match": [
+        {
+          "rule": "N-missing:world-compAdded",
+          "fact": "listeners-changed:world"
+        },
+        {
+          "rule": "N-extra:world-compAdded",
+          "fact": "listeners-changed:world"
+        },
+        {
+          "rule": "N-order:world-compAdded",
+          "fact": "listeners-changed:world"
+        }
+      ],
+      "since": "2.5.0",
+      "version_note": "the dispatch loop of 2.5.0; nov-world-compadded-live-array is the same mutant for 2.4.0 and older"
     },
     {
       "name": "nov-filter-leave-live-array",
@@ -283,7 +359,36 @@
           "rule": "N-order:filter-leave",
           "fact": "listeners-changed:filter"
         }
-      ]
+      ],
+      "until": "2.4.0",
+      "version_note": "the dispatch loop of 2.4.0 and older; 2.5.0 rewrote it (the dispatch ends at a listener that undoes the change), nov-filter-leave-live-array-250 is the same mutant there"
+    },
+    {
+      "name": "nov-filter-leave-live-array-250",
+      "kind": "bug",
+      "configs": [
+        "rel",
+        "dbg"
+      ],
+      "origin": "completeness critique (M2, the same class in filters); the code after 2.4.0, where the dispatch ends at a listener that undoes the change (on older trees the patch does not apply: n/a)",
+      "what": "The OnEntityRemoved dispatch of a filter walks the live listener array: a listener that unsubscribes during it makes the next one miss the event, one subscribed during it gets it at once",
+      "expect": "N-missing or N-extra:filter-leave with fact listeners-changed:filter",
+      "match": [
+        {
+          "rule": "N-missing:filter-leave",
+          "fact": "listeners-changed:filter"
+        },
+        {
+          "rule": "N-extra:filter-leave",
+          "fact": "listeners-changed:filter"
+        },
+        {
+          "rule": "N-order:filter-leave",
+          "fact": "listeners-changed:filter"
+        }
+      ],
+      "since": "2.5.0",
+      "version_note": "the dispatch loop of 2.5.0; nov-filter-leave-live-array is the same mutant for 2.4.0 and older"
     },
     {
       "name": "nov-typed-added-live-array",
@@ -337,7 +442,35 @@
         }
       ],
       "since": "2.2.2",
-      "version_note": "the 2.2.2 Add, which takes the typed listeners after the world update; nov-typed-added-live-array is the same mutant for 2.2.1 and older"
+      "version_note": "the Add of 2.2.2 to 2.4.0, which takes the typed listeners after the world update (2.5.0 changed those lines, nov-typed-added-live-array-250); nov-typed-added-live-array is the same mutant for 2.2.1 and older",
+      "until": "2.4.0"
+    },
+    {
+      "name": "nov-typed-added-live-array-250",
+      "kind": "bug",
+      "configs": [
+        "rel",
+        "dbg"
+      ],
+      "origin": "completeness critique (M2, the same class in typed listeners); the Add of 2.5.0 (on older trees the patch does not apply: n/a)",
+      "what": "The OnAdded loop of a pool reads the live listener array instead of the one the dispatch holds: a listener that unsubscribes itself makes the next one miss its OnAdded, one subscribed during it gets it at once",
+      "expect": "N-missing or N-extra:typed-added with fact listeners-changed:typed",
+      "match": [
+        {
+          "rule": "N-missing:typed-added",
+          "fact": "listeners-changed:typed"
+        },
+        {
+          "rule": "N-extra:typed-added",
+          "fact": "listeners-changed:typed"
+        },
+        {
+          "rule": "N-order:typed-added",
+          "fact": "listeners-changed:typed"
+        }
+      ],
+      "since": "2.5.0",
+      "version_note": "the Add of 2.5.0, which tells the typed listeners subscribed when it started; nov-typed-added-live-array-222 is the same mutant for 2.2.2 to 2.4.0"
     },
     {
       "name": "rev-typed-added-early-capture-222",
@@ -347,7 +480,7 @@
         "dbg"
       ],
       "since": "2.2.2",
-      "version_note": "rolls back a fix of the 2.2.2 code itself (the OnAdded dispatch takes the typed listeners after the world update)",
+      "version_note": "rolls back a fix of the 2.2.2 code itself (the OnAdded dispatch takes the typed listeners after the world update); the contract of 2.2.2 to 2.4.0, 2.5.0 changed it (rev-typed-added-early-capture-250, rev-typed-added-late-subscriber-250)",
       "origin": "rollback of the last 2.2.2 fix (CHANGELOG 2.2.2 Changed: a typed listener a filter or world listener subscribes during an Add of its pool gets its OnAdded when the pool already had typed listeners)",
       "what": "The OnAdded dispatch keeps the typed listeners the pool had before the filter and world listeners ran: one they subscribe during the Add misses its OnAdded, one they unsubscribe still gets it",
       "expect": "N-missing, N-extra or N-order:typed-added with a listeners-changed fact",
@@ -362,6 +495,57 @@
         },
         {
           "rule": "N-order:typed-added",
+          "fact": "listeners-changed:*"
+        }
+      ],
+      "until": "2.4.0"
+    },
+    {
+      "name": "rev-typed-added-late-subscriber-250",
+      "kind": "bug",
+      "configs": [
+        "rel",
+        "dbg"
+      ],
+      "since": "2.5.0",
+      "version_note": "rolls back a fix made after 2.4.0 (CHANGELOG [Unreleased], Fixed, Behaviour change): up to 2.4.0 this was the documented behaviour of a pool that had a typed listener when the Add started",
+      "origin": "rollback of the 2.5.0 rule for typed listeners (a listener hears the changes that happen after it subscribed), found by the stand as FC-NEW-1 on a pool without typed listeners",
+      "what": "The OnAdded dispatch takes the typed listeners subscribed once the filter and world listeners ran, as in 2.4.0: one they subscribe during the Add gets the OnAdded of that Add",
+      "expect": "N-extra:typed-added with fact typed-subscribed-during-add",
+      "match": [
+        {
+          "rule": "N-extra:typed-added",
+          "fact": "typed-subscribed-during-add"
+        },
+        {
+          "rule": "N-order:typed-added",
+          "fact": "typed-subscribed-during-add"
+        }
+      ]
+    },
+    {
+      "name": "rev-typed-added-early-capture-250",
+      "kind": "bug",
+      "configs": [
+        "rel",
+        "dbg"
+      ],
+      "since": "2.5.0",
+      "version_note": "the Add of 2.5.0; rev-typed-added-early-capture-222 is the mutant of this place for 2.2.2 to 2.4.0",
+      "origin": "the 2.5.0 form of rev-typed-added-early-capture-222: since 2.5.0 the listeners of the start are the ones an Add tells, less those unsubscribed during it (CHANGELOG [Unreleased], guides/component-listeners.md)",
+      "what": "The OnAdded dispatch goes to every typed listener the pool had when the Add started: one that a filter or world listener unsubscribes during the Add still gets its OnAdded",
+      "expect": "N-extra or N-order:typed-added with a listeners-changed fact",
+      "match": [
+        {
+          "rule": "N-extra:typed-added",
+          "fact": "listeners-changed:*"
+        },
+        {
+          "rule": "N-order:typed-added",
+          "fact": "listeners-changed:*"
+        },
+        {
+          "rule": "N-missing:typed-added",
           "fact": "listeners-changed:*"
         }
       ]

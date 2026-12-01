@@ -4,7 +4,7 @@
 
 ## ParallelRunner
 
-Data-parallel work over a filter or group without delegates or per-call allocations. A job is a struct implementing `IRangeJob`; the runner copies it to each worker without boxing.
+Data-parallel work over a filter or group without delegates or per-call allocations. A job is a struct implementing `IRangeJob`. `Run` takes it by value and keeps one copy of it, without boxing; every worker and the calling thread execute that same copy. A field the job writes is therefore shared by all threads and never reaches the struct passed to `Run`: keep results in component data, or in an array the job references and indexes by its range.
 
 <<< @/snippets/Guides/Threading.cs#job{csharp}
 
@@ -38,6 +38,12 @@ For a group, index `Data1`/`Data2` from `start` to `end`:
 ### Rules for jobs
 
 - Jobs may read and write component data of the entities in their range and nothing else: no structural changes, no listeners, no filter or group registration.
+- A job's own fields are read-only inputs: all threads execute one copy of the struct, so a field written in `Execute` (a counter, a sum) is a data race, and its value is not returned to the caller.
+- `Modify` and `MarkChanged` of a [change-tracking](./change-tracking.md) pool may be called in a job for the entities of its range. The world's change counter is incremented without synchronization, so two workers can give their components the same version, and a worker that read the counter late can leave it below versions other workers handed out: a component written in the job can then show as changed against a bookmark taken after the job. No write is lost, also across the counter's wrap: a version ahead of the counter counts as the newest, the aging of old versions never overwrites a fresh one, and at the first wrap one worker ages the old versions while the others wait before they store a version of the new turn.
 - Two jobs must not run at the same time on one runner.
 - An exception in a worker is rethrown by `Run` on the calling thread once every worker stopped; the chunks not yet started are skipped.
 - Dispose the runner on shutdown: `Dispose()` stops the worker threads, and `Run` on a disposed runner throws `ObjectDisposedException`.
+
+::: info Changed in 2.5.0
+Up to 2.4.0 the counter went negative at its wrap (see [Counter wrap](./change-tracking.md#counter-wrap)). The handling of the wrap that replaces it also covers versions written by jobs, as described above.
+:::

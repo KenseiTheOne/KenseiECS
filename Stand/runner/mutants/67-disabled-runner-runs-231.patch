@@ -1,7 +1,8 @@
 Mutant: disabled-runner-runs-231
 Kind: bug
 Since: 2.3.1
-Version-note: the 2.3.1 SystemsRunner.RunSystems; disabled-runner-runs-230 is the same mutant for 2.3.0, disabled-runner-runs for 2.2.2 and older
+Until: 2.4.0
+Version-note: the SystemsRunner.RunSystems of 2.3.1 and 2.4.0 (2.5.0 rewrote its cleanup, disabled-runner-runs-250 is the same mutant there); disabled-runner-runs-230 is the same mutant for 2.3.0, disabled-runner-runs for 2.2.2 and older
 Class: flags
 Configs: rel, dbg
 Expect: RUNNER-RUN-DISABLED-RAN, RUNNER-RUN-ORDER, BOOTSTRAP-LIFECYCLE

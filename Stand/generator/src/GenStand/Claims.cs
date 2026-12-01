@@ -19,6 +19,12 @@ namespace KenseiStand.Generator {
         public string Doc;
         public string Section;
         public string Quote;
+        /// <summary>
+        /// The same promise in the words of later versions (version, sentence): a tree whose document has one of them makes
+        /// the promise too, so a rewritten sentence does not switch the rule off (the claim stays active, the note names the
+        /// wording found).
+        /// </summary>
+        public List<(string Since, string Quote)> Rewordings = new();
 
         // Per tree (Claims.For):
         public bool Active;
@@ -109,8 +115,47 @@ namespace KenseiStand.Generator {
                 Quote = "an override of a generated `Init` without that call leaves the base fields `null` and skips the base `OnInit`, which is the warning `KECS013`" },
             new() { Id = "kecs013-lib-visible", Since = "2.2.2", Doc = Guide, Section = "Inheritance",
                 Quote = "for a base in another assembly it is recognised only by injected fields visible from the derived assembly, `protected` or `public`" },
+            // 2.5.0 added the warnings KECS014-KECS016 and the errors KECS017-KECS019 and rewrote the sentence: the same
+            // promise (the errors and the warnings the table lists, nothing else) in the words of that version.
             new() { Id = "diagnostics-are-errors-222", Since = "2.2.2", Doc = Guide, Section = "Diagnostics",
-                Quote = "All diagnostics are errors, except the warning KECS013." },
+                Quote = "All diagnostics are errors, except the warning KECS013.",
+                Rewordings = { ("2.5.0", "KECS001 to KECS012 and KECS017 to KECS019 are errors. KECS013 to KECS016 are warnings") } },
+            // 2.5.0: fields marked for injection that the generated Init leaves out are reported, and the attributes are
+            // recognised by their classes (a using alias works). Up to 2.4.0: "Static fields are ignored." and nothing on
+            // properties, two kinds of attribute or aliases (docs/architecture.md: the receiver looks for the short names).
+            new() { Id = "kecs014-static-250", Since = "2.5.0", Doc = Guide, Section = "What gets generated",
+                Quote = "A static field is left alone (warning `KECS014`)" },
+            new() { Id = "kecs015-field-target-250", Since = "2.5.0", Doc = Guide, Section = "What gets generated",
+                Quote = "so is the backing field of an auto-property marked `[field: Pool]` (warning `KECS015`)" },
+            new() { Id = "kecs015-event-250", Since = "2.5.0", Doc = Guide, Section = "What gets generated",
+                Quote = "The same holds for `[field: Pool]` on a field-like event (warning `KECS015`)" },
+            new() { Id = "kecs016-two-kinds-250", Since = "2.5.0", Doc = Guide, Section = "What gets generated",
+                Quote = "with two kinds on one field the first in that order is applied and the other is reported (warning `KECS016`)" },
+            new() { Id = "alias-injected-250", Since = "2.5.0", Doc = Guide, Section = "What gets generated",
+                Quote = "The attributes are recognised by their classes, not by how they are written" },
+            // 2.5.0: errors instead of generated code that did not compile (a member named Init, a class named Init) or a
+            // filter that threw when Init built it (a type in [Exc] and in [Inc] or [Any]). KECS017 (file-local types, C# 11)
+            // has a claim too, but the stand compiles C# 9 and has no layout for it.
+            new() { Id = "kecs017-file-local-250", Since = "2.5.0", Doc = Guide, Section = "What gets generated",
+                Quote = "a file-local system class (`file partial class`, C# 11), a class nested in a file-local type and a file-local component type in `[Inc]`, `[Exc]` or `[Any]` are the error `KECS017`" },
+            new() { Id = "kecs018-init-name-250", Since = "2.5.0", Doc = Guide, Section = "What gets generated",
+                Quote = "a field, property, event or nested type named `Init`, and a class named `Init`, are the error `KECS018`" },
+            new() { Id = "kecs019-inc-exc-250", Since = "2.5.0", Doc = Guide, Section = "What gets generated",
+                Quote = "A type in `[Exc]` that is also in `[Inc]` or `[Any]` is the error `KECS019`" },
+            // 2.5.0: what the stand found on 2.4.0 in hierarchies with hand-written overrides. A class that lists IInitSystem
+            // is chained over hand-written overrides of any Init the runner does not reach (2.2.2 said so only for a public
+            // Init next to the explicit one), unless a base above that Init has injected fields: then it is the 2.1 layout.
+            // And the base.Init call of the 2.1 layout must arrive: a call that an Init overload takes is KECS006.
+            new() { Id = "chain-over-any-override-250", Since = "2.5.0", Doc = Guide, Section = "Inheritance",
+                Quote = "such a class is chained over them too" },
+            new() { Id = "layout21-hidden-fields-250", Since = "2.5.0", Doc = Guide, Section = "Inheritance",
+                Quote = "is this layout as well, not a chained one: without the `base.Init` call it is `KECS006`" },
+            new() { Id = "layout21-call-diverted-250", Since = "2.5.0", Doc = Guide, Section = "Inheritance",
+                Quote = "does not run the base `Init` and is `KECS006` like a missing call" },
+            // 2.5.0: a type the compiler cannot resolve in [Inc]/[Exc]/[Any] no longer makes the generator throw. The rule
+            // behind it is universal (the generator must not fail); the claim records the sentence.
+            new() { Id = "unresolved-type-250", Since = "2.5.0", Doc = Guide, Section = "What gets generated",
+                Quote = "is left to the compiler: the filter is written with the name as given, and every other system keeps its `Init`" },
             new() { Id = "upgrade-delete-line", Since = "2.2.0", Doc = Guide, Section = "Upgrading from 2.1",
                 Quote = "that call is `KECS012`: delete the line" },
             new() { Id = "upgrade-order-222", Since = "2.2.2", Doc = Guide, Section = "Upgrading from 2.1",
@@ -153,10 +198,15 @@ namespace KenseiStand.Generator {
                 string text = Text(c.Doc);
                 if (text != null) {
                     bool found = text.Contains(Normalize(c.Quote), StringComparison.Ordinal);
+                    var reworded = found ? default : c.Rewordings.FirstOrDefault(r => text.Contains(Normalize(r.Quote), StringComparison.Ordinal));
                     if (found) {
                         c.Active = true;
                         c.State = "active";
                         c.Note = reached ? "" : $"the sentence is already in this tree's {c.Doc} (package {version}, documents ahead of package.json)";
+                    } else if (reworded.Quote != null) {
+                        c.Active = true;
+                        c.State = "active";
+                        c.Note = $"in the words of {reworded.Since}: '{reworded.Quote}'";
                     } else if (!reached) {
                         c.Active = false;
                         c.State = "later";

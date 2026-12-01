@@ -1,5 +1,7 @@
 Mutant: nov-copy-dead-leaks-entity
 Kind: bug
+Until: 2.4.0
+Version-note: the CopyEntity of 2.4.0 and older (2.5.0 rewrote the lines after the checks, nov-copy-dead-leaks-entity-250 is the same mutant there)
 Class: same class, new place (G1 class: a side effect before the check)
 Configs: rel, dbg
 Expect: rel: defect contract:debug-table/copy-dead:World.CopyEntity

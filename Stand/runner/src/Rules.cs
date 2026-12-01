@@ -29,6 +29,7 @@ namespace Stand.Runner {
         public const string InitState = "RUNNER-INITIALIZED-STATE";
         public const string DestroySequence = "RUNNER-DESTROY-SEQUENCE";
         public const string DestroyNotNoop = "RUNNER-DESTROY-NOT-NOOP";
+        public const string DestroyThrows = "RUNNER-DESTROY-THROWS";
         public const string SharedSlots = "RUNNER-SHARED-RUNNER-SLOTS";
         public const string SharedRunnerAccepted = "RUNNER-SHARED-RUNNER-ACCEPTED";
         public const string SharedRunnerRejectState = "RUNNER-SHARED-RUNNER-REJECT-STATE";
@@ -111,6 +112,16 @@ namespace Stand.Runner {
             Add(DestroyNotNoop, "contract-violation", "high",
                 title: "Destroy of an uninitialized runner (also after a failed Init) destroyed something",
                 contract: "runner.md: \"Destroy ... is a no-op before Init (and after a failed one, which already rolled back)\".");
+            Add(DestroyThrows, "contract-violation", "medium",
+                title: "Destroy stops at a system whose Destroy throws: a system is not destroyed, a nested runner stays initialized, or the exception does not come out " +
+                       "as documented (one rethrown as is, several as one flat AggregateException in the order they were thrown)",
+                contract: "2.5.0, XML SystemsRunner: \"A Destroy that throws does not stop the others: every system is destroyed, then the exception is rethrown (several: one flat " +
+                          "AggregateException, in the order they were thrown)\"; XML Destroy(World): \"If the Destroy of a system throws, every other system is still destroyed, nested " +
+                          "runners included; then the exception is rethrown as is, or, when more than one Destroy threw, one flat AggregateException holds them all in the order they " +
+                          "were thrown (never an AggregateException of a nested runner inside it)\"; runner.md: \"A Destroy that throws does not stop the others: every system is " +
+                          "destroyed, those of nested runners included, and then the exception is rethrown as is\"; CHANGELOG 2.5.0 (Fixed).",
+                caveat: "Up to 2.4.0 no document says what Destroy does when a Destroy throws (it stopped at the first throwing system and left a nested runner after it " +
+                        "initialized): there the module records the behaviour as the contract question Q-DESTROY-THROWS instead.");
             Add(SharedSlots, "contract-violation", "medium", known: "R3",
                 title: "A runner in two slots: SetActive by index or name of one slot switches it off everywhere, while the other slots report \"enabled\"",
                 contract: "runner.md (IsEnabled of a nested runner): for a group IsEnabled \"always equals the group's slot in the parent ... GetSystemInfo(index).IsEnabled, IsActive(name) " +

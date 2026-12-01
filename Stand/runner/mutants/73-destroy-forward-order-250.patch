@@ -1,0 +1,21 @@
+Mutant: destroy-forward-order-250
+Kind: bug
+Class: lifecycle
+Configs: rel, dbg
+Since: 2.5.0
+Version-note: the DestroyAll of 2.5.0 (a Destroy that throws does not stop the others); destroy-forward-order is the same mutant for 2.4.0 and older
+Expect: RUNNER-DESTROY-SEQUENCE, BOOTSTRAP-LIFECYCLE
+Why: Destroy runs in registration order
+
+diff --git a/KenseiECS/Systems/SystemsRunner.cs b/KenseiECS/Systems/SystemsRunner.cs
+--- a/KenseiECS/Systems/SystemsRunner.cs
++++ b/KenseiECS/Systems/SystemsRunner.cs
+@@ -1073,7 +1073,7 @@
+             _initialized = false;
+             _initProgress = 0;
+ 
+-            for (int i = _destroySystems.Count - 1; i >= 0; i--) {
++            for (int i = 0; i < _destroySystems.Count; i++) {
+                 var system = _destroySystems[i];
+                 var nested = system as SystemsRunner;
+                 if (nested != null && nested.GetType() == typeof(SystemsRunner)) {

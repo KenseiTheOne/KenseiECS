@@ -1,0 +1,25 @@
+Mutant: nov-unsub-clear-keeps-250
+Kind: bug
+Since: 2.5.0
+Version-note: the World.Clear of 2.5.0 (it rethrows the first exception of an AutoReset after clearing everything); nov-unsub-clear-keeps-230 is the same mutant for 2.3.0 to 2.4.0
+Class: same class, new place (2.3.0: World.UnsubscribeLater)
+Configs: rel, dbg
+Expect: defect unsub-later:clear-drops repro-verified
+Why: World.Clear keeps the queued removals: the queue holds the listeners (views) until the next tick
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -744,12 +744,6 @@
+             for (int i = 0; i < _groups.Count; i++) {
+                 _groups[i].Clear();
+             }
+-
+-            // Every entity is gone, so queued listener removals have nothing left to remove.
+-            for (int i = 0; i < _pendingUnsubscribes.Count; i++) {
+-                _pendingUnsubscribes[i].Clear();
+-            }
+-            _hasPendingUnsubscribes = false;
+ 
+             if (failed != null) {
+                 ExceptionDispatchInfo.Capture(failed).Throw();

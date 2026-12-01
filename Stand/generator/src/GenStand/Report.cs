@@ -295,7 +295,7 @@ namespace KenseiStand.Generator {
             }
             sb.AppendLine();
 
-            sb.AppendLine("## Known issues: GN1–GN8 from the 2.2.0 review, NF1–NF5 found by the stand");
+            sb.AppendLine("## Known issues: GN1–GN8 from the 2.2.0 review, NF1–NF12 found by the stand");
             sb.AppendLine();
             sb.AppendLine("| id | issue | status here | defects | regressions / questions | hits |");
             sb.AppendLine("|---|---|---|---|---|---|");

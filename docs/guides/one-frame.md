@@ -40,6 +40,10 @@ A plain component holds one value per entity, and `Add` throws on the second one
 
 <<< @/snippets/Guides/OneFrame.cs#register-buffer{csharp}
 
+::: warning Register the buffer type
+`AddEvent` adds the `EventBuffer<T>` component, and nothing removes it unless the type is registered with `OneFrame<EventBuffer<T>>()` (or `DelHere`). Without the registration the events of earlier frames stay in `Values`: every consumer reads them again each frame (a hit of 10 added every frame takes 10, then 20, then 30) and the list keeps growing. Nothing reports it, in release or under `KENSEI_DEBUG`. A plain one-frame component fails loudly in the same situation: its `Add` in the next frame throws because the component is still there.
+:::
+
 The `Values` lists are pooled: removing the component returns its list to the pool, so a `OneFrame<EventBuffer<T>>` registration stops allocating once the pool has reached its peak — as many lists as the most entities that held a buffer of that type at once, each grown to the most events one entity received.
 
 ::: warning Copies of a buffer share its list

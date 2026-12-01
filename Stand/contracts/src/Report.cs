@@ -625,6 +625,7 @@ namespace Stand.Contracts {
             }
             RenderProbes(sb, "### The FirstGrowthAfterReserve contract", d?.FirstGrowth);
             RenderProbes(sb, "### Filter.Entities spans and the enumerator around Reserve", d?.Spans);
+            RenderProbes(sb, "### The findings of the 2.4.0 review (snapshots, Load and listeners, a throwing or undoing listener, the change counter, Playback, the cleanup of a failing Run)", d?.Review240);
             sb.AppendLine("### Exception texts");
             sb.AppendLine();
             if (!model.Meta.KenseiDebug) {

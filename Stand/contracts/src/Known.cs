@@ -102,7 +102,25 @@ namespace Stand.Contracts {
                 Title = "KENSEI_DEBUG: the nested-runner World check of Add/AddGroup/AddPhase throws after the registration (a phantom entry, the rejected runner marked as a child)",
                 Match = f => StateOf(f) && f.Member.StartsWith("SystemsRunner.Add", StringComparison.Ordinal) && f.Variant == "curated:nested-other-world"
             },
+            // The findings of the 2.4.0 review of the core: the probes of DiagnosticsReview240, by the prefix of their id.
+            Review("RV1", "snapshot:", "A snapshot does not keep the generations of the slots without an entity: after Load a handle that was dead at Save names the next entity created in its slot"),
+            Review("RV2", "load:", "WorldSerializer.Load and pool listeners: a listener that destroys a restored entity lets its other components land on the freed slot (KENSEI_DEBUG: Load throws), and one that derives a stored component makes Load throw"),
+            Review("RV3", "throw:", "A filter or world listener, or AutoReset, that throws in the middle of an Add or Remove leaves pools, masks, filters and groups disagreeing, or an alive entity without components"),
+            Review("RV4", "undo:", "A listener that undoes the change it is told about (removes the component in OnEntityAdded/OnComponentAdded, adds it back in the removal callbacks): the listeners after it get the two events in reverse order"),
+            Review("RV5", "change-version:", "The change counter is an int that overflows: after int.MaxValue writes ChangedSince misses changes and reports old components as changed"),
+            Review("RV6", "playback:", "Commands a listener records into a CommandBuffer during its Playback: the 17th entity they create throws IndexOutOfRangeException"),
+            Review("RV7", "run:", "A OneFrame cleanup that throws while a system's exception is on its way out of Run replaces that exception and keeps the OneFrame types after it from being cleaned"),
         };
+
+        private static KnownDefect Review(string id, string prefix, string title) {
+            return new KnownDefect {
+                Id = id, FoundIn = "2.4.0 (review of the core)", Shows = "both", Title = title,
+                Match = f => Id(f).StartsWith(prefix, StringComparison.Ordinal) && f.Rule == "review-240",
+                NotChecked = m => m.Diag == null ? "the diagnostics did not run"
+                    : m.Diag.Review240 == null || !m.Diag.Review240.Any(p => p.Id.StartsWith(prefix.TrimEnd(':') + "/", StringComparison.Ordinal) && (p.Status == "ok" || p.Status == "violated"))
+                        ? "the probes of this finding did not run on this version" : null
+            };
+        }
 
         /// <summary>
         /// Set Finding.Known on every entry that matches a known problem (the first that matches), then on

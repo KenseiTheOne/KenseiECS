@@ -50,8 +50,8 @@
     </ItemGroup>
 
     <ItemGroup>
-        <!-- ComponentPool resolves interface methods through reflection (IL2067):
-             keep the ECS and the game untrimmed, trim only the BCL. -->
+        <!-- WorldSerializer finds pools and component types by name through reflection
+             (IL2026/IL2057/IL2060): keep the ECS and the game untrimmed, trim only the BCL. -->
         <TrimmerRootAssembly Include="KenseiECS" />
         <TrimmerRootAssembly Include="KenseiECS.Demo.Game" />
     </ItemGroup>

@@ -251,7 +251,7 @@ namespace KenseiStand.Generator {
                 if (c.Id == baseId) {
                     break;
                 }
-                foreach (var f in c.Fields.Where(f => !f.Static)) {
+                foreach (var f in c.Fields.Where(f => f.Injected)) {
                     set.Add(c.Id + "." + f.Name.TrimStart('@'));
                 }
             }
@@ -278,7 +278,7 @@ namespace KenseiStand.Generator {
                 return "unexplained";
             }
             var chain = new[] { leaf }.Concat(p.Ancestors(leaf)).ToList();
-            var silent = SilentClasses(p, r);
+            var silent = SilentClasses(p, contract, r);
             if (silent.Count == 0) {
                 return null;
             }
@@ -292,7 +292,7 @@ namespace KenseiStand.Generator {
                     }
                     continue;
                 }
-                var own = c.Fields.Where(f => !f.Static).Select(f => c.Id + "." + f.Name.TrimStart('@')).ToList();
+                var own = c.Fields.Where(f => f.Injected).Select(f => c.Id + "." + f.Name.TrimStart('@')).ToList();
                 bool ran = own.Any(f => !r.NullAfter.Contains(f)) || r.Events.Any(e => e.Tag == "OnInit:" + c.Id);
                 if (ran) {
                     breaker = c;
@@ -303,19 +303,19 @@ namespace KenseiStand.Generator {
         }
 
         /// <summary>
-        /// Classes of the run's chain whose injected fields stay null, alias-only classes left out (the
-        /// generator never sees them, on any tree). A generated Init that is never called leaves its fields
+        /// Classes of the run's chain whose injected fields stay null, alias-only classes left out where the
+        /// documents of the tree say the generator does not see them (up to 2.4.0). A generated Init that is never called leaves its fields
         /// null too; a hand-written Init the documents chain to and that does not run is a defect of its own
         /// (R-BASE-INIT-SKIPPED), and one they do not chain to (a non-system base) is not expected to run.
         /// </summary>
-        private static List<ClassModel> SilentClasses(ProgramModel p, DigestRun r) {
+        private static List<ClassModel> SilentClasses(ProgramModel p, Contract contract, DigestRun r) {
             var leaf = p.Cls(r.Cls);
             var result = new List<ClassModel>();
             if (leaf == null) {
                 return result;
             }
             foreach (var c in new[] { leaf }.Concat(p.Ancestors(leaf))) {
-                if (c.IsGenerated && !Contract.IsAliasOnly(c) && r.NullAfter.Any(n => n.StartsWith(c.Id + "."))) {
+                if (c.IsGenerated && !contract.AliasIgnored(c) && r.NullAfter.Any(n => n.StartsWith(c.Id + "."))) {
                     result.Add(c);
                 }
             }
@@ -346,7 +346,7 @@ namespace KenseiStand.Generator {
                     continue;
                 }
                 var chain = new[] { leaf }.Concat(p.Ancestors(leaf)).ToList();
-                var silent = SilentClasses(p, run);
+                var silent = SilentClasses(p, contract, run);
                 var silentIds = new HashSet<string>(silent.Select(c => c.Id));
                 int top = chain.FindLastIndex(c => silentIds.Contains(c.Id));
                 string error = breaker != null ? ErrorOn(new[] { breaker.Id }) : ErrorOn(chain.Take(top + 1).Select(c => c.Id));

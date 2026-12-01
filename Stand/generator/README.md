@@ -22,11 +22,15 @@ SDK 8 or newer: `dotnet` from `PATH`, `$DOTNET` or `$DOTNET_ROOT/dotnet`; withou
 
 ## What a run checks
 
-1. **Programs.** The layout catalog (`src/GenStand/Catalog.cs`, about 340 layouts: every base kind ×
+1. **Programs.** The layout catalog (`src/GenStand/Catalog.cs`, about 370 layouts: every base kind ×
    assembly × the derived class listing `IInitSystem` × `OnInit` calling `base.Init`, feature probes —
    groups of two to four types, `[Shared]` of interface, abstract, generic and nested types, filter
    attributes in one list, a foreign attribute in front of the injection attribute, hand-written
-   overrides without `base.Init` in one and in two assemblies —, the documented diagnostics) and random
+   overrides without `base.Init` in one and in two assemblies, static marked fields, `[field: Pool]` on an
+   auto-property or a field-like event, two kinds of attribute on one field, a class named `OnInit`, hand-written
+   overrides between generated classes, a hook over a generated base that calls no base, component types that join the
+   compilation after the generator ran —, the
+   documented diagnostics) and random
    programs (`Fuzz.cs`; seed N+i for program i, 600 in `--quick`, 6000 in `--full`). A program that does
    not compile even without the generator is discarded, never reported.
 2. **Pipeline** (`Pipeline.cs`). Lib and Main compilations, the generator, the compiler, the runtime;
@@ -38,7 +42,10 @@ SDK 8 or newer: `dotnet` from `PATH`, `$DOTNET` or `$DOTNET_ROOT/dotnet`; withou
    reported (with the reason KECS006 must name, `R-KECS-TEXT`), nothing else is; the order of a chained
    `Init` is the one of the tree's version (2.2.0/2.2.1: `base.Init` before the derived fields, 2.2.2:
    after them and before the derived `OnInit`); 2.2.2's warning KECS013 on a hand-written override
-   without `base.Init` (`R-MISSING-WARNING` when it is missing).
+   without `base.Init` and 2.5.0's KECS014–KECS016 on marked fields the generated `Init` leaves out
+   (`R-MISSING-WARNING` when one is missing); 2.5.0's errors KECS018 (a member or class named `Init`) and
+   KECS019 (a type in `[Exc]` and in `[Inc]` or `[Any]`); the severity of every KECS id the documents list
+   (`R-KECS-SEVERITY`: errors KECS001–KECS012 and KECS017–KECS019, warnings KECS013–KECS016).
 4. **Injected values.** After `SystemsRunner.Init` every non-null injected field is compared with what
    the documented call returns on the same `World` and `SharedData` (docs/guides/source-generator.md,
    "Injected with"): the filter of its `[Inc]/[Exc]/[Any]` attributes (`End` returns the existing
@@ -62,7 +69,11 @@ documents contain it. A claim is active when the tree's document contains the se
 document is not part of the tree, when the version is new enough). A violation of an inactive claim is
 a question: a promise made later than the tree, or one its documents dropped (then the report says to
 update `Claims.cs`). A rule may rest on the same promise in the words of two versions (`a|b`): one active
-sentence is enough. The report lists every claim and its state.
+sentence is enough. A claim may also list the same promise in the words of a later version
+(`Rewordings`): a tree whose document has one of them makes the promise, and the note names the wording
+found, so a rewritten sentence does not switch the rule off (2.5.0 rewrote "All diagnostics are errors,
+except the warning KECS013." into "KECS001 to KECS012 and KECS017 to KECS019 are errors. KECS013 to KECS016 are warnings", claim
+`diagnostics-are-errors-222`). The report lists every claim and its state.
 
 **2.2.2.** The rules 2.2.2 changed switch on the 2.2.2 sentences of the tree's own documents (also before
 `package.json` is bumped), each with its quote in `Claims.cs`:
@@ -78,6 +89,30 @@ sentence is enough. The report lists every claim and its state.
 | `chain-over-overrides-222` | "a derived class that lists `IInitSystem` itself is still chained over them, since the interface then maps to its generated `Init`": over hand-written overrides of a public `Init` that an explicit `IInitSystem.Init` next to it does not call, such a class is chained (KECS012 with `base.Init` in `OnInit`); on 2.2.0/2.2.1 the same layout is the 2.1 layout, and its KECS012 stays GN2 |
 | `hook-222`, `hook-layout21-222` | "Override the hook, and it runs once, after the derived fields are filled" (CS0111/CS0108/CS0114 over the hook become defects; on 2.2.0/2.2.1 they are questions, GN4); KECS006 for such an override in the 2.1 layout |
 | `upgrade-order-222` | after the documented upgrade from 2.1 the base still sees the derived fields (GN7). The 2.2.0/2.2.1 guide says both "makes the call before the derived fields" and "The order stays the same": a question there |
+
+**2.5.0.** The rules 2.5.0 added switch on its sentences in the tree's own documents (the working copy before
+`package.json` is bumped too):
+
+| claim (since 2.5.0) | what changes |
+|---|---|
+| `kecs014-static-250` | "A static field is left alone (warning `KECS014`)": a static marked field gets KECS014 on its class, also on a class without another injected field (`F-static-field`, `F-static-only`); up to 2.4.0 ("Static fields are ignored.") silence is expected |
+| `kecs015-field-target-250` | "the backing field of an auto-property marked `[field: Pool]` (warning `KECS015`)": KECS015 on the class, the property stays null, the other fields are injected (`F-field-target-only`, `F-field-target-next`; on 2.4.0 the second one is `R-GEN-ERROR` with the mechanism `backing-field`, known issue NF6, the bug the 2.5.0 CHANGELOG lists as fixed) |
+| `kecs016-two-kinds-250` | "the first in that order is applied and the other is reported (warning `KECS016`)": KECS016 on a class with `[Pool] [Shared]`, `[Inc(...)] [Pool]` or `[Group] [Shared]` on one field, and the first kind injected (`F-two-kinds`) |
+| `alias-injected-250` | "The attributes are recognised by their classes, not by how they are written": a class whose fields are all marked through a using alias is held to the contract like any other; up to 2.4.0 it is documented to get nothing (docs/architecture.md, the short names) and what follows is a question |
+| `kecs015-event-250` | "The same holds for `[field: Pool]` on a field-like event (warning `KECS015`)": KECS015 on a class with `[field: Pool]` on an event, the other fields are injected (`F-field-target-event`, `F-field-target-event-next`); up to 2.4.0 silence is expected |
+| `kecs018-init-name-250` | "a field, property, event or nested type named `Init`, and a class named `Init`, are the error `KECS018`": KECS018 on the class, no `Init` generated (`N-KECS018-field`, `N-KECS018-property`, `N-KECS018-class-name`); on 2.4.0 these are `R-GEN-ERROR` (CS0102, CS0542) with the mechanism `init-name`, known issue NF7. `F-class-named-oninit` (no claim: 2.5.0 leaves the hook out of a class named `OnInit`) must simply work; on 2.4.0 it is CS0542, NF7 too |
+| `kecs019-inc-exc-250` | "A type in `[Exc]` that is also in `[Inc]` or `[Any]` is the error `KECS019`": KECS019 on the class (`N-KECS019-inc`, `N-KECS019-any`). Without it the build goes through and the filter throws in `Init`, so a missing KECS019 is `R-MISSING-KECS` as a defect (otherwise that rule only asks a question); on 2.4.0 the throw is documented (concepts/filters.md) and only a note |
+| `kecs017-file-local-250` | "a file-local system class (...) are the error `KECS017`": listed in the claims, not modelled (see Limitations) |
+| `chain-over-any-override-250` | "the same holds over hand-written overrides of a `public virtual void Init` that a class between declares itself (...): such a class is chained over them too": a class that lists `IInitSystem` over a hand-written override of any `Init` the runner does not reach, with no injected fields above that `Init`, is chained (works; KECS012 with `base.Init` in `OnInit`; with an `Init` overload in between the documents leave it open) (`F-list-over-override-of-hidden-virtual/*`). Up to 2.4.0 the documents describe the 2.1 layout there, and the generator's KECS012 / KECS006 stays GN2 |
+| `layout21-hidden-fields-250` | "is this layout as well, not a chained one: without the `base.Init` call it is `KECS006`": the same class when a base above that `Init` has injected fields (the `Init` hides a generated one). The KECS006 was already expected from 2.2.2 (`layout21-kecs006-222`), but a missing one is only a question there; with this claim it is a defect (`R-MISSING-KECS`, `MISSINGKECS|KECS006|layout21:not-impl-...:nocall:visible-fields`), because without it the class is chained and the fields stay null (`F-list-over-override-of-hiding-init/*`, known issue NF11) |
+| `layout21-call-diverted-250` | "does not run the base `Init` and is `KECS006` like a missing call": the 2.1 layout whose `base.Init(world, shared)` an `Init` overload of a class in between takes gets KECS006 where a missing call would (the base `Init` is the one the runner reaches, or a base has injected fields) (`N-KECS006-layout21-call-diverted*`); up to 2.4.0 the oracle asks a question (`NULLQ|diverted|...`, known issue NF10). Over an abstract base `Init` the same call loses nothing and is not even a question (`F-layout21-abstract-overload-call`) |
+| `unresolved-type-250` | "is left to the compiler: the filter is written with the name as given, and every other system keeps its `Init`": recorded only; the rule behind it is universal (the generator must not throw). The layouts `F-late-type-inc` and `F-late-type-mixed` name component types from `StandLate`, declared in a file that joins the compilation after the generator ran (`ProgramModel.LateTypes`), like the output of another generator; 2.4.0 and older throw on them (`R-CRASH`, mechanism `unresolved-type`, known issue NF12) |
+
+The warnings are expected on top of whatever the layout expects (`Expectation.Warnings`, "works (...), warning
+KECS014" in the layout table); a missing one is `R-MISSING-WARNING` (`MISSINGWARN|KECS014|static-field`, ...), one
+the contract does not expect is `R-FALSE-KECS`. They do not count as a diagnostic that leaves the class without its
+`Init`. Programs model them with `FieldModel.Static`, `FieldModel.Property` and `FieldModel.Also`; fuzz programs do not
+use them, so the same seeds give the same programs on every tree.
 
 Warnings in generated code: CS0108/CS0114 where the generated `Init` hides an inherited `Init` break
 the CHANGELOG 2.2.0 promise ("declared new, no more CS0108/CS0114") and are defects; CS0108/CS0114 on
@@ -160,13 +195,33 @@ the base), KILLED-OTHER-RULE, KILLED-NO-REPRO and SURVIVED are failures.
 | `receiver-first-attribute-of-list` | bug | the receiver reads the first attribute of a list only (`[System.NonSerialized, Pool]`) | R-GEN-MISSING, R-FIELDS-NULL |
 | `receiver-first-list-only` | bug | the receiver reads the first attribute list only (`[System.NonSerialized] [Pool]`) | R-GEN-MISSING, R-FIELDS-NULL |
 | `shared-type-flat-name` | bug | a `[Shared]` type is written as namespace + simple name (nested and generic types break) | R-GEN-ERROR |
+| `no-kecs014-static-250` | bug | a static marked field is skipped without KECS014 | R-MISSING-WARNING |
+| `kecs016-silent-250` | bug | the second kind of attribute on a field is dropped without KECS016 | R-MISSING-WARNING |
+| `kecs014-error-250` | bug | KECS014 is reported as an error, the build fails | R-KECS-SEVERITY |
+| `backing-field-injected-250` | bug | rollback of the 2.5.0 fix: the backing field of a `[field: Pool]` property counts as injected again | R-GEN-ERROR |
+| `alias-unresolved-250` | bug | rollback of the 2.5.0 fix: attributes written through a using alias are not resolved | R-GEN-MISSING, R-FIELDS-NULL |
+| `kecs018-silent-250` | bug | a field or property named `Init` is not reported, the generated `Init` collides with it (CS0102) | R-GEN-ERROR |
+| `kecs019-silent-250` | bug | a type in `[Exc]` and in `[Inc]` or `[Any]` is not reported, the filter throws in `Init` | R-MISSING-KECS |
+| `kecs015-event-silent-250` | bug | `[field: Pool]` on a field-like event is left out without KECS015 | R-MISSING-WARNING |
+| `hook-left-to-base-250` | bug | rollback of the 2.5.0 fix of NF8: an override of a base hook is left to a generated base whose `Init` calls no base, and never runs | R-HOOK-ONCE |
+| `override-of-generated-unseen-250` | bug | rollback of the 2.5.0 fix of NF9: a hand-written override between generated classes is judged by what the compilation binds it to before the generated code exists | R-FALSE-KECS, R-OTHER-KECS, R-CASCADE |
+| `diverted-call-silent-250` | bug | rollback of the 2.5.0 diagnostic (NF10): a `base.Init` that an `Init` overload takes counts as the call of the 2.1 layout | R-BASE-INIT-SKIPPED, R-FIELDS-NULL |
+| `hidden-fields-chained-250` | bug | rollback of the 2.5.0 fix of NF11: a listing class is chained over an override of an `Init` that hides a generated one | R-MISSING-KECS, R-FALSE-KECS |
+| `unresolved-type-throws-250` | bug | rollback of the 2.5.0 fix of NF12: an unresolved type in `[Inc(typeof(X))]` throws, and no safety net keeps the other classes | R-CRASH, R-FIELDS-NULL |
 | `fix-nf2-key-escape` | fix | emulated correction of NF2: NF2 must go, nothing new may appear | — |
 | `fix-nf2-key-unicode-escape-222` | fix | 2.2.2 fixed NF2 itself: another correct form of the key literal (`\uXXXX` escapes) must give nothing new | — |
 
 `nov-gen-exc-dropped`, `nov-gen-shared-key-ignored`, `rb-init-new-modifier`, `diag-text-kecs006-sealed-reason` and
 `uninjected-group4-field` change code that 2.2.2 rewrote: they stop at 2.2.1 (`Until: 2.2.1`), and a `-222` twin
 (`Since: 2.2.2`) makes the same change in the final 2.2.2 generator; `fix-nf2-key-escape` stops at 2.2.1 too, where
-`fix-nf2-key-unicode-escape-222` takes over.
+`fix-nf2-key-unicode-escape-222` takes over. The receiver mutants `receiver-first-attribute-of-list` and
+`receiver-first-list-only` stop at 2.4.0 (`Until: 2.4.0`), whose receiver 2.5.0 rewrote (aliases, `[field: ...]`
+properties); their `-250` twins make the same change there. `nov-gen-exc-dropped-222`, `diag-args-kecs008-field-type`
+and `fix-nf2-key-unicode-escape-222` stop at 2.4.0 as well: 2.5.0 reads the types of a filter attribute into lists and
+checks the kind of the `[Shared]` key constant, and `nov-gen-exc-dropped-250`, `diag-args-kecs008-field-type-250` and
+`fix-nf2-key-unicode-escape-250` make the same changes there. The other `-250` mutants are for 2.5.0 and newer
+(`Since: 2.5.0`; `no-kecs014-static-250` was re-cut when KECS015 learned field-like events): they roll back what 2.5.0
+added or fixed, the last five the fixes of NF8 to NF12.
 
 A patch is a unified diff against the repository root with a header before the first `diff`/`---`
 line: `Mutant:`, `Kind: bug|fix`, `Expect:` (rules a bug mutant should add), `Removes:` (known issues a
@@ -197,7 +252,12 @@ builds are labelled by the tree (`st-<flavor>-<mutant>`).
 
 ## Limitations
 
-Programs come from the model (`Model.cs`): no properties with injection, no other generators in the
-same compilation, no incremental IDE runs and no real Unity pipeline (asmdef, Bee); the driver is
+Programs come from the model (`Model.cs`): properties only as `[field: ...]` auto-properties and events only as
+`[field: ...]` field-like events (catalog), members named `Init` only as a field or a property, using
+aliases only as `using InjPool = KenseiECS.PoolAttribute;` in the same file (no `global using`: the stand compiles
+C# 9, the language of Unity; no `[K::Pool]` namespace alias; no file-local types, so KECS017 is checked only by
+`KenseiECS.Generators.Tests`), no other generators in the
+same compilation (their output is imitated by a late file with component types, `ProgramModel.LateTypes`; a type that does
+not exist at all, a typo, would make the program invalid and is tested by `KenseiECS.Generators.Tests`), no incremental IDE runs and no real Unity pipeline (asmdef, Bee); the driver is
 Roslyn 4.8 or, with `--roslyn 3.8.0`, the generation Unity 2021.3 uses. The runtime check is
 `SystemsRunner.Init` on a fresh `World`; `Run` and `Destroy` are not driven. Severity is an estimate.

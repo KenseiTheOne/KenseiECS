@@ -52,7 +52,9 @@ namespace Docs.Snippets.ListenerBridge {
             var entity = world.CreateEntity(new Health { Value = 100f });
 
             // #region subscribe
-            // Subscribe: adds a Listeners<IDamageListener> component if the entity has none
+            // Subscribe: adds a Listeners<IDamageListener> component if the entity has none.
+            // Name the interface: Subscribe(entity, enemyView) compiles too, but C# infers
+            // EnemyView and the view lands in a Listeners<EnemyView> that no system reads.
             world.Subscribe<IDamageListener>(entity, enemyView);
 
             // Unsubscribe — the (now empty) Listeners component stays, the entity stays alive

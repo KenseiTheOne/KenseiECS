@@ -81,6 +81,44 @@ namespace Stand.Contracts.Probe {
         public void OnRemoved(int entityIndex, ref CA component) { Removed?.Invoke(entityIndex); }
     }
 
+    // Listeners that run what a probe gives them and keep what they were told, in order (the probes of
+    // DiagnosticsReview240: a listener that undoes the change, destroys the entity or throws).
+    public sealed class HookListener<T> : IComponentListener<T> where T : struct, IComponent {
+        public Action<int> Added;
+        public Action<int> Removed;
+        public readonly System.Collections.Generic.List<string> Log = new();
+        public void OnAdded(int entityIndex, ref T component) { Log.Add("added"); Added?.Invoke(entityIndex); }
+        public void OnRemoved(int entityIndex, ref T component) { Log.Add("removed"); Removed?.Invoke(entityIndex); }
+    }
+
+    public sealed class HookFilterListener : IFilterListener {
+        public Action<int> Added;
+        public Action<int> Removed;
+        public readonly System.Collections.Generic.List<string> Log = new();
+        public void OnEntityAdded(Filter filter, int entityIndex) { Log.Add("added"); Added?.Invoke(entityIndex); }
+        public void OnEntityRemoved(Filter filter, int entityIndex) { Log.Add("removed"); Removed?.Invoke(entityIndex); }
+    }
+
+    public sealed class HookWorldListener : IWorldEventListener {
+        public Action<int, int> Added;
+        public Action<int, int> Removed;
+        public readonly System.Collections.Generic.List<string> Log = new();
+        public void OnEntityCreated(int entityIndex) { Log.Add("created"); }
+        public void OnEntityDestroyed(int entityIndex) { Log.Add("destroyed"); }
+        public void OnComponentAdded(int entityIndex, int typeIndex) { Log.Add("added"); Added?.Invoke(entityIndex, typeIndex); }
+        public void OnComponentRemoved(int entityIndex, int typeIndex) { Log.Add("removed"); Removed?.Invoke(entityIndex, typeIndex); }
+    }
+
+    // A component whose AutoReset throws while Throw is set (the group probe of DiagnosticsReview240).
+    public struct CThrowReset : IComponent, IAutoReset<CThrowReset> {
+        public bool Throw;
+        public void AutoReset(ref CThrowReset c) {
+            if (c.Throw) {
+                throw new InvalidOperationException("reset");
+            }
+        }
+    }
+
     public static class ListenerChecks {
         // Whether the Listeners<IProbeListener> of the entity's slot holds the listener.
         public static bool Holds(World w, Entity e, IProbeListener l) {

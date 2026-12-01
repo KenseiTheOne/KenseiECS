@@ -77,6 +77,25 @@ namespace KenseiStand.FuzzCore {
             public CT[] Any;
             public readonly HashSet<int> Members = new();
             public readonly List<int> Listeners = new();
+            // 2.5.0: the notifications of this filter in progress, innermost last (see NotifyFilter).
+            public readonly List<NotifyFrame> Frames = new();
+        }
+
+        // 2.5.0 (IFilterListener and IWorldEventListener XML docs): a notification in progress. Key is the component type,
+        // or -1 for OnEntityCreated/OnEntityDestroyed (world) and for a filter's enter/leave. Told is the position of the
+        // listener being told (-1: none yet).
+        private sealed class NotifyFrame {
+            public int Idx;
+            public int Gen;
+            public int Key;
+            public int Told = -1;
+            public Cb Kind;
+            // Position of the last listener to tell; -2 until NotifyWorld chose them.
+            public int Last = -2;
+            // The listener array when the change happened, once the listeners changed since (null while they did not),
+            // and the listeners being told when they are not simply that array.
+            public int[] Base;
+            public int[] Listeners;
         }
 
         private sealed class TypeFilters {
@@ -138,6 +157,32 @@ namespace KenseiStand.FuzzCore {
         private long _filterCbRuns;
         // The documents of the tree describe the 2.2.2 contract (see Contract.V222 and the claims since 2.2.2).
         private readonly bool _v222 = Contract.V222;
+        // The documents of the tree are newer than 2.4.0: a change nested in the notification of another change of the
+        // same entity (and type) is told only to the listeners that heard of that one, and the notification of a change
+        // ends once the change is undone (claim dispatch-ends-on-undo).
+        private readonly bool _v250 = Contract.V250;
+        // 2.5.0: the world listener notifications in progress, innermost last.
+        private readonly List<NotifyFrame> _wframes = new();
+        // 2.5.0: the entity CreateEntity or CopyEntity is making with no world listener when it began (World._unannounced).
+        private EH _unannounced = EH.Null;
+        private readonly List<EH> _unannouncedOuter = new();
+
+        private bool Unannounced(int idx, int gen) =>
+            (idx == _unannounced.I && gen == _unannounced.G) || _unannouncedOuter.Exists(h => h.I == idx && h.G == gen);
+
+        private void BeginUnannounced(EH h, EH outer) {
+            if (outer.G != 0) {
+                _unannouncedOuter.Add(outer);
+            }
+            _unannounced = h;
+        }
+
+        private void EndUnannounced(EH outer) {
+            _unannounced = outer;
+            if (outer.G != 0) {
+                _unannouncedOuter.RemoveAt(_unannouncedOuter.Count - 1);
+            }
+        }
         private bool _inWarmup;
         private int _warmupTemp = -1;
         private long _warmupNestedFires;
@@ -372,6 +417,9 @@ namespace KenseiStand.FuzzCore {
         private EH Alloc() {
             int idx;
             bool reused = false;
+            // 2.5.0 (CreateEntity and CopyEntity with world listeners): world listeners still to be told that a component of
+            // the old entity of the slot handed out next was removed are told first; the slot is the same as without them.
+            FinishNextSlotRemovals();
             if (_free.Count > 0) {
                 idx = _free[_free.Count - 1];
                 _free.RemoveAt(_free.Count - 1);
@@ -502,6 +550,299 @@ namespace KenseiStand.FuzzCore {
             }
         }
 
+        // ---- 2.5.0: notifications of nested changes (claim dispatch-ends-on-undo)
+        //
+        // CONTRACT (after 2.4.0, IFilterListener and IWorldEventListener XML docs): every listener hears the changes of an
+        // entity (and component type) that happen after it subscribed, alternately, in order, and last what the world holds.
+        // A change nested in the notification of another change of the same entity and key goes only to the listeners that
+        // heard of that one (up to its Told) and to the ones subscribed after it happened and before the nested one; a
+        // notification ends once its change no longer holds; a listener subscribed after a change happened is not told of
+        // it (OnEntityCreated excepted: it goes to the listeners subscribed when it is sent). When a slot whose old entity's
+        // removal is still being told is handed out, the listeners left hear it first. With one listener and no notification of the
+        // entity in progress, the implementation keeps none; the model does the same.
+
+        private bool Dispatching => _world.Count > 0 && !_suppressWorld;
+
+        private static int KeyOf(CT? t) => t.HasValue ? (int)t.Value : -1;
+
+        private NotifyFrame OpenFrame(List<NotifyFrame> frames, int idx, int gen, int key, int below) {
+            for (int f = below - 1; f >= 0; f--) {
+                var fr = frames[f];
+                if (fr.Idx == idx && fr.Key == key && fr.Gen == gen) {
+                    return fr;
+                }
+            }
+            return null;
+        }
+
+        private NotifyFrame BeginWorld(int idx, CT? t, Cb kind) {
+            var fr = new NotifyFrame { Idx = idx, Gen = SlotAt(idx).Gen, Key = KeyOf(t), Kind = kind };
+            _wframes.Add(fr);
+            return fr;
+        }
+
+        private void EndWorld(NotifyFrame fr) {
+            int at = _wframes.IndexOf(fr);
+            if (at >= 0) {
+                _wframes.RemoveRange(at, _wframes.Count - at);
+            }
+        }
+
+        private bool WorldChangeHolds(NotifyFrame fr, Cb kind) {
+            var s = _slots[fr.Idx];
+            if (s.Gen != fr.Gen) {
+                return false;
+            }
+            switch (kind) {
+                case Cb.CompAdded: return s.Mask.Contains((CT)fr.Key);
+                case Cb.CompRemoved: return !s.Mask.Contains((CT)fr.Key);
+                case Cb.Created: return s.State == 1;
+                default: return s.State != 1;
+            }
+        }
+
+        // NotifyWorld: the world listeners of notification fr.
+        private void NotifyWorld(NotifyFrame fr, Cb kind) {
+            CT? t = fr.Key >= 0 ? (CT)fr.Key : null;
+            if ((kind == Cb.CompAdded || kind == Cb.CompRemoved) && _slots[fr.Idx].State == 0) {
+                AddFact("stale-world-event", fr.Idx, null, "Q-stale-world-event");
+                if (Readings.Contains("Q-stale-world-event")) {
+                    return;
+                }
+            }
+            int first = 0;
+            int last;
+            int[] listeners;
+            if (fr.Last == -2) {
+                last = Resolve(fr, kind);
+                listeners = fr.Listeners ?? _world.ToArray();
+            } else {
+                // FinishRemovalsOfSlot told (some of) them already.
+                last = fr.Last;
+                listeners = fr.Listeners ?? fr.Base ?? _world.ToArray();
+                first = fr.Told + 1;
+            }
+            for (int i = first; i <= last; i++) {
+                if (i <= fr.Told) {
+                    continue;
+                }
+                if (!WorldChangeHolds(fr, kind)) {
+                    AddFact("notify-undone", fr.Idx, "dispatch-ends-on-undo");
+                    return;
+                }
+                int lid = listeners[i];
+                fr.Told = i;
+                WorldCb(lid, kind, fr.Idx, t);
+            }
+        }
+
+        // The listeners notification fr tells (see NotifyWorld); returns the position of the last one.
+        private int Resolve(NotifyFrame fr, Cb kind) {
+            var current = _world.ToArray();
+            var mine = fr.Base;
+            int[] listeners = null;
+            int last = -2;
+            var outer = OpenFrame(_wframes, fr.Idx, fr.Gen, fr.Key, _wframes.IndexOf(fr));
+            if (outer != null) {
+                AddFact("notify-nested", fr.Idx, "dispatch-ends-on-undo");
+                var heard = outer.Listeners ?? outer.Base;
+                if (heard == null && mine == null) {
+                    last = outer.Told;
+                } else {
+                    // Of an entity's lifecycle the outer notification is its creation: a listener not told of it is not
+                    // told of the destroy that undoes it.
+                    if (fr.Key < 0) {
+                        // World.ResolveNotify: a destroy nested in the creation goes to no listener that will never hear the creation.
+                        listeners = outer.Last == -2
+                            ? Join(heard ?? current, outer.Told, current, mine ?? current, null, -1)
+                            : Join(heard ?? current, outer.Told, current, mine ?? current, outer.Base ?? current, outer.Last);
+                    } else {
+                        listeners = Join(heard ?? current, outer.Told, current, mine ?? current, outer.Base ?? current, outer.Told);
+                    }
+                }
+            }
+            if (last == -2 && listeners == null) {
+                if (mine == null) {
+                    last = current.Length - 1;
+                } else if (kind == Cb.Created) {
+                    // OnEntityCreated goes to the listeners subscribed when it is sent.
+                    listeners = current;
+                } else {
+                    // A listener subscribed after the change happened is not told of it.
+                    listeners = Join(mine, mine.Length - 1, current, mine, null, -1);
+                }
+            }
+            if (listeners != null) {
+                fr.Listeners = listeners;
+                last = listeners.Length - 1;
+            }
+            fr.Last = last;
+            return last;
+        }
+
+        private void FinishNextSlotRemovals() {
+            if (_v250 && Dispatching) {
+                while (_free.Count > 0 && RemovalOpen(_free[_free.Count - 1])) {
+                    FinishRemovalsOfSlot(_free[_free.Count - 1]);
+                }
+            }
+        }
+
+        private bool RemovalOpen(int idx) {
+            int gen = _slots[idx].Gen;
+            return _wframes.Exists(fr => fr.Idx == idx && fr.Kind == Cb.CompRemoved && fr.Gen == gen && (fr.Last == -2 || fr.Told < fr.Last));
+        }
+
+        // World.FinishRemovalsOfSlot: the listeners left of every open removal notification of the slot's old entity are
+        // told, innermost first, before the slot is handed out.
+        private void FinishRemovalsOfSlot(int idx) {
+            int gen = _slots[idx].Gen;
+            AddFact("removal-finished-before-reuse", idx, "dispatch-ends-on-undo");
+            for (int f = _wframes.Count - 1; f >= 0; f--) {
+                if (f >= _wframes.Count) {
+                    continue;
+                }
+                var fr = _wframes[f];
+                if (fr.Idx != idx || fr.Kind != Cb.CompRemoved || fr.Gen != gen) {
+                    continue;
+                }
+                int last = fr.Last == -2 ? Resolve(fr, Cb.CompRemoved) : fr.Last;
+                var listeners = fr.Listeners ?? fr.Base ?? _world.ToArray();
+                while (_wframes.Contains(fr) && _slots[idx].Gen == gen && fr.Told + 1 <= last) {
+                    fr.Told++;
+                    WorldCb(listeners[fr.Told], Cb.CompRemoved, idx, (CT)fr.Key);
+                }
+            }
+        }
+
+        // A notification of its own, begun when the change is complete (OnEntityCreated without a creation notification,
+        // OnEntityDestroyed).
+        private void NotifyWorldNow(Cb kind, int idx, CT? t) {
+            if (!Dispatching) {
+                return;
+            }
+            var s = SlotAt(idx);
+            if (kind == Cb.Destroyed && Unannounced(idx, s.Gen)) {
+                // 2.5.0: destroyed while CreateEntity or CopyEntity made it with no world listener when it began: a
+                // listener subscribed since never heard of it.
+                AddFact("destroyed-unannounced", idx, "dispatch-ends-on-undo");
+                return;
+            }
+            if (_world.Count == 1 && OpenFrame(_wframes, idx, s.Gen, KeyOf(t), _wframes.Count) == null
+                && kind != Cb.CompAdded && kind != Cb.CompRemoved) {
+                WorldCb(_world[0], kind, idx, t);
+                return;
+            }
+            var fr = BeginWorld(idx, t, kind);
+            try {
+                NotifyWorld(fr, kind);
+            } finally {
+                EndWorld(fr);
+            }
+        }
+
+        // NotifyFilter: the listeners of filter f of the entity entering or leaving it.
+        private void NotifyFilter(MFilter f, int idx, bool entered) {
+            var kind = entered ? Cb.Enter : Cb.Leave;
+            var listeners = f.Listeners.ToArray();
+            NotifyFrame outer = null;
+            for (int k = f.Frames.Count - 1; k >= 0; k--) {
+                if (f.Frames[k].Idx == idx) {
+                    outer = f.Frames[k];
+                    break;
+                }
+            }
+            if (listeners.Length == 1 && outer == null) {
+                FilterCb(listeners[0], kind, f, idx);
+                return;
+            }
+            int last = listeners.Length - 1;
+            int[] told = null;
+            if (outer != null) {
+                AddFact("notify-nested", idx, "dispatch-ends-on-undo");
+                var heard = outer.Listeners ?? outer.Base;
+                if (heard == null) {
+                    last = outer.Told;
+                } else {
+                    listeners = told = Join(heard, outer.Told, listeners, outer.Base ?? listeners);
+                    last = told.Length - 1;
+                }
+            }
+            var fr = new NotifyFrame { Idx = idx, Key = -1, Listeners = told };
+            f.Frames.Add(fr);
+            try {
+                for (int i = 0; i <= last; i++) {
+                    if (i != 0 && f.Members.Contains(idx) != entered) {
+                        AddFact("notify-undone", idx, "dispatch-ends-on-undo");
+                        break;
+                    }
+                    int lid = listeners[i];
+                    fr.Told = i;
+                    FilterCb(lid, kind, f, idx);
+                }
+            } finally {
+                int at = f.Frames.IndexOf(fr);
+                if (at >= 0) {
+                    f.Frames.RemoveRange(at, f.Frames.Count - at);
+                }
+            }
+        }
+
+        // The listeners a notification tells once the listeners changed since it began, or since the one it is nested in
+        // began: of `heard` (up to `told`) the ones still subscribed, then the ones of `mine` (the array when this change
+        // happened) that are not in `before` (the array when the outer change happened), still subscribed and not told
+        // of the outer change: they subscribed after it. before == null: no outer change.
+        private static int[] Join(int[] heard, int told, int[] current, int[] mine, int[] before, int listed) {
+            var joined = new List<int>();
+            for (int i = 0; i <= told; i++) {
+                if (Array.IndexOf(current, heard[i]) >= 0) {
+                    joined.Add(heard[i]);
+                }
+            }
+            if (before != null) {
+                foreach (int lid in mine) {
+                    if (Array.IndexOf(before, lid) < 0 && Array.IndexOf(current, lid) >= 0 && Array.IndexOf(heard, lid, 0, listed + 1) < 0) {
+                        joined.Add(lid);
+                    }
+                }
+            }
+            return joined.ToArray();
+        }
+
+        private static int[] Join(int[] heard, int told, int[] current, int[] before) => Join(heard, told, current, current, before, told);
+
+        // A listener array is about to change: the notifications in progress keep the one they began with.
+        private static void KeepNotifiedArray(List<NotifyFrame> frames, List<int> current) {
+            int[] old = null;
+            foreach (var fr in frames) {
+                if (fr.Base == null) {
+                    fr.Base = old ??= current.ToArray();
+                }
+            }
+        }
+
+        private bool TypeQuiet(CT t) {
+            if (!_tables.TryGetValue(t, out var tf)) {
+                return true;
+            }
+            foreach (var f in tf.Inc) {
+                if (f.Listeners.Count > 0) {
+                    return false;
+                }
+            }
+            foreach (var f in tf.Exc) {
+                if (f.Listeners.Count > 0) {
+                    return false;
+                }
+            }
+            foreach (var f in tf.Any) {
+                if (f.Listeners.Count > 0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         // ------------------------------------------------------------------ filters
 
         private bool Match(MFilter f, int idx) {
@@ -559,6 +900,10 @@ namespace KenseiStand.FuzzCore {
                 return;
             }
             _filterCbRuns++;
+            if (_v250) {
+                NotifyFilter(f, idx, true);
+                return;
+            }
             var ls = f.Listeners.ToArray();
             foreach (int lid in ls) {
                 FilterCb(lid, Cb.Enter, f, idx);
@@ -581,6 +926,10 @@ namespace KenseiStand.FuzzCore {
                 }
             }
             _filterCbRuns++;
+            if (_v250) {
+                NotifyFilter(f, idx, false);
+                return;
+            }
             var ls = f.Listeners.ToArray();
             foreach (int lid in ls) {
                 FilterCb(lid, Cb.Leave, f, idx);
@@ -763,7 +1112,16 @@ namespace KenseiStand.FuzzCore {
                 AddFact("dying-readd", idx);
             }
             int gen0 = s.Gen;
-            bool hooked = Hooked(t);
+            // Which typed listeners an Add tells (claim typed-subscribed-later):
+            // - up to 2.2.1 a pool with hooks when the Add starts (typed listeners, change tracking, an owning group)
+            //   tells the listeners subscribed once the filter and world listeners ran;
+            // - 2.2.2 to 2.4.0 (CHANGELOG 2.2.2, Behaviour change; guides/component-listeners.md) only a pool that has
+            //   typed listeners when the Add starts does, the ones subscribed once the filter and world listeners ran;
+            // - 2.5.0 (CHANGELOG [Unreleased], guides/component-listeners.md): a listener hears the changes that
+            //   happen after it subscribed, so the ones subscribed when the Add starts that still are when the
+            //   dispatch starts. One subscribed during the Add gets its first OnAdded from the next one.
+            int[] typedAtStart = _typed[t].ToArray();
+            bool hooked = _v222 ? typedAtStart.Length > 0 : Hooked(t);
             Adopt(val, idx);
             var inst = new MInst { Uid = ++_uid, Val = val, Slot = idx };
             s.Comps[t] = inst;
@@ -775,15 +1133,38 @@ namespace KenseiStand.FuzzCore {
                 s.ReAdds++;
             }
             s.Mask.Add(t);
-            if (UpdateFiltersOnAdd(idx, t)) {
+            if (_v250 && Dispatching) {
+                // 2.5.0: with world listeners the Add is a notification from the start, before the filters are updated: a
+                // filter listener that undoes it tells no world listener (none heard of the Add), and they hear of neither.
+                if (_world.Count == 1 && TypeQuiet(t) && OpenFrame(_wframes, idx, s.Gen, KeyOf(t), _wframes.Count) == null) {
+                    UpdateFiltersOnAdd(idx, t);
+                    WorldCb(_world[0], Cb.CompAdded, idx, t);
+                } else {
+                    var fr = BeginWorld(idx, t, Cb.CompAdded);
+                    try {
+                        UpdateFiltersOnAdd(idx, t);
+                        if (Dispatching) {
+                            NotifyWorld(fr, Cb.CompAdded);
+                        }
+                    } finally {
+                        EndWorld(fr);
+                    }
+                }
+            } else if (UpdateFiltersOnAdd(idx, t)) {
                 // CONTRACT (2.2.2, CHANGELOG Changed, world-events.md): a filter listener removed the component again
                 // (or destroyed the entity); its OnComponentRemoved went out, no OnComponentAdded follows it.
                 AddFact("add-lost-world", idx, "world-add-lost");
+            } else if (_v250) {
+                // 2.5.0: a world listener a filter listener subscribed meanwhile is not told of this Add (it happened
+                // before the listener subscribed).
             } else {
                 DispatchWorld(Cb.CompAdded, idx, t);
             }
             if (hooked) {
-                var ls = _typed[t].ToArray();
+                var ls = _v250 ? Array.FindAll(typedAtStart, _typed[t].Contains) : _typed[t].ToArray();
+                if (ls.Length != _typed[t].Count) {
+                    AddFact("typed-subscribed-during-add", idx, "typed-subscribed-later");
+                }
                 foreach (int lid in ls) {
                     // CONTRACT (2.1.1 changelog, ComponentPool.Add XML doc): once the component is gone, the
                     // remaining typed listeners get no OnAdded. "Gone" means this component; another one
@@ -931,12 +1312,35 @@ namespace KenseiStand.FuzzCore {
             AutoReset(inst.Val);
             s.Comps.Remove(t);
             s.Mask.Remove(t);
+            if (_v250 && Dispatching) {
+                // 2.5.0: the mirror of PoolAddCore.
+                if (_world.Count == 1 && TypeQuiet(t) && OpenFrame(_wframes, idx, gen0, KeyOf(t), _wframes.Count) == null) {
+                    UpdateFiltersOnRemove(idx, t);
+                    WorldCb(_world[0], Cb.CompRemoved, idx, t);
+                } else {
+                    var fr = BeginWorld(idx, t, Cb.CompRemoved);
+                    try {
+                        UpdateFiltersOnRemove(idx, t);
+                        if (Dispatching) {
+                            NotifyWorld(fr, Cb.CompRemoved);
+                        }
+                    } finally {
+                        EndWorld(fr);
+                    }
+                }
+                if (s.State == 1 && s.Comps.Count == 0) {
+                    DestroyInternal(idx);
+                }
+                return;
+            }
             UpdateFiltersOnRemove(idx, t);
             if (_v222 && (s.Gen != gen0 || s.Mask.Contains(t))) {
                 // CONTRACT (2.2.2, CHANGELOG Changed, world-events.md): a filter listener added the component back (its
                 // OnComponentAdded went out) or destroyed the entity and a new one took the slot (its events went out):
                 // no OnComponentRemoved for the slot follows.
                 AddFact("remove-kept-world", idx, "world-remove-kept");
+            } else if (_v250) {
+                // 2.5.0: the mirror of PoolAddCore: no event for a listener subscribed after the removal.
             } else {
                 DispatchWorld(Cb.CompRemoved, idx, t);
             }
@@ -951,7 +1355,11 @@ namespace KenseiStand.FuzzCore {
             s.ReAdds = 0;
             s.Edits = 0;
             try {
-                DispatchWorld(Cb.Destroyed, idx, null);
+                if (_v250) {
+                    NotifyWorldNow(Cb.Destroyed, idx, null);
+                } else {
+                    DispatchWorld(Cb.Destroyed, idx, null);
+                }
             } finally {
                 try {
                     int passes = 0;
@@ -987,7 +1395,13 @@ namespace KenseiStand.FuzzCore {
                     s.State = 0;
                     s.Mask.Clear();
                     s.DyingAdds = 0;
-                    _free.Add(idx);
+                    // 2.5.0 (World.DestroyEntity XML doc): a slot whose interrupted destroy left components orphaned in
+                    // their pools is not handed out again until Clear.
+                    if (_v250 && s.Comps.Count > 0) {
+                        AddFact("orphan-slot-kept", idx, "dispatch-ends-on-undo");
+                    } else {
+                        _free.Add(idx);
+                    }
                     _freedThisOp.Add(idx);
                 }
             }
@@ -1015,7 +1429,23 @@ namespace KenseiStand.FuzzCore {
                     return;
                 }
             }
+            if (_v250) {
+                NotifyWorldNow(Cb.Created, h.I, null);
+                return;
+            }
             DispatchWorld(Cb.Created, h.I, null);
+        }
+
+        // 2.5.0: CreateEntity and CopyEntity with world listeners are a notification of the new entity from the start, so a
+        // listener that destroys it while it is made tells no world listener of that (none heard of the entity).
+        private void FinishCreated(EH h, NotifyFrame fr) {
+            if (fr == null) {
+                DispatchCreated(h);
+            } else if (!IsAlive(h)) {
+                AddFact("created-dead", h.I, "created-alive-only");
+            } else if (Dispatching) {
+                NotifyWorld(fr, Cb.Created);
+            }
         }
 
         // ------------------------------------------------------------------ public primitives
@@ -1027,8 +1457,26 @@ namespace KenseiStand.FuzzCore {
                 throw new ObjectDisposedException("World");
             }
             var h = Alloc();
-            PoolAddCore(h.I, v, -1);
-            DispatchCreated(h);
+            var fr = _v250 && Dispatching ? BeginWorld(h.I, null, Cb.Created) : null;
+            var outer = _unannounced;
+            bool track = _v250 && fr == null;
+            if (track) {
+                BeginUnannounced(h, outer);
+            }
+            try {
+                try {
+                    PoolAddCore(h.I, v, -1);
+                } finally {
+                    if (track) {
+                        EndUnannounced(outer);
+                    }
+                }
+                FinishCreated(h, fr);
+            } finally {
+                if (fr != null) {
+                    EndWorld(fr);
+                }
+            }
             return h;
         }
 
@@ -1040,6 +1488,9 @@ namespace KenseiStand.FuzzCore {
         }
 
         public override EH CopyEntity(EH src) {
+            // 2.5.0 (World.CopyEntity): the removals still being told about the slot handed out next are finished
+            // before the source is checked.
+            FinishNextSlotRemovals();
             if (!IsAlive(src)) {
                 // Documented outcome (debug-mode.md): Entity.Null in release, a throw under KENSEI_DEBUG; nothing else.
                 AddFact("copy-src-dead", src.I, "copy-dead", decision: false);
@@ -1061,6 +1512,13 @@ namespace KenseiStand.FuzzCore {
             }
             bool srcChangedNoted = false;
             var dst = Alloc();
+            var created = _v250 && Dispatching ? BeginWorld(dst.I, null, Cb.Created) : null;
+            var outerUnannounced = _unannounced;
+            bool tracking = _v250 && created == null;
+            if (tracking) {
+                BeginUnannounced(dst, outerUnannounced);
+            }
+            try {
             for (int w = 0; w <= _maxWord; w++) {
                 var ss = _slots[src.I];
                 var snap = new List<CT>();
@@ -1111,7 +1569,19 @@ namespace KenseiStand.FuzzCore {
                 }
             }
             done:
-            DispatchCreated(dst);
+            if (tracking) {
+                tracking = false;
+                EndUnannounced(outerUnannounced);
+            }
+            FinishCreated(dst, created);
+            } finally {
+                if (tracking) {
+                    EndUnannounced(outerUnannounced);
+                }
+                if (created != null) {
+                    EndWorld(created);
+                }
+            }
             return dst;
         }
 
@@ -1644,9 +2114,11 @@ namespace KenseiStand.FuzzCore {
                     if (!_filterByName.TryGetValue(def.F, out var f)) {
                         return false;
                     }
+                    KeepNotifiedArray(f.Frames, f.Listeners);
                     f.Listeners.Add(lid);
                     break;
                 case "world":
+                    KeepNotifiedArray(_wframes, _world);
                     _world.Add(lid);
                     break;
                 default:
@@ -1670,10 +2142,12 @@ namespace KenseiStand.FuzzCore {
                     break;
                 case "filter":
                     if (_filterByName.TryGetValue(def.F, out var f)) {
+                        KeepNotifiedArray(f.Frames, f.Listeners);
                         f.Listeners.Remove(lid);
                     }
                     break;
                 case "world":
+                    KeepNotifiedArray(_wframes, _world);
                     _world.Remove(lid);
                     break;
             }

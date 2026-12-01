@@ -68,6 +68,7 @@ namespace Stand.Contracts {
         public List<ContractProbe> FirstGrowth = new();
         public List<ContractProbe> Spans = new();
         public List<ContractProbe> V230 = new();   // Diagnostics230: Filter.ReservedCount from the types, World.UnsubscribeLater
+        public List<ContractProbe> Review240 = new();   // DiagnosticsReview240: the findings of the 2.4.0 review of the core
         public LeakCheck Leak;
         public List<string> Errors = new();   // a check that threw outside its own probes: the stand could not look
     }
@@ -90,6 +91,7 @@ namespace Stand.Contracts {
             Guard(d, "spans", () => CheckSpans(d));
             Guard(d, "leak", () => d.Leak = CheckLeak());
             Guard(d, "v230", () => Diagnostics230.Run(d));
+            Guard(d, "review240", () => DiagnosticsReview240.Run(d));
             return d;
         }
 

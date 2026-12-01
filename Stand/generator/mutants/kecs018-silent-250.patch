@@ -1,0 +1,17 @@
+Mutant: kecs018-silent-250
+Kind: bug
+Since: 2.5.0
+Version-note: KECS018 exists from 2.5.0
+Expect: R-GEN-ERROR
+Why: Rollback of a 2.5.0 diagnostic: a field or property named Init next to injected fields is no longer reported as KECS018, the generated Init is emitted next to it and does not compile (CS0102), as up to 2.4.0 (guide 2.5.0: 'a field, property, event or nested type named Init, and a class named Init, are the error KECS018').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -1073,5 +1073,5 @@
+                 }
+             }
+-            foreach (var member in symbol.GetMembers("Init")) {
++            foreach (var member in symbol.GetMembers("Init").Where(m => m is IMethodSymbol)) {
+                 if (member is IMethodSymbol || member.IsImplicitlyDeclared || !member.Locations.Any(l => l.IsInSource)) {
+                     continue;

@@ -45,6 +45,31 @@ of the tree say (`Contract.V222`, the claims since 2.2.2 in `src/Mechanism.cs`),
 | `warmup-events-suppressed` | world events are suppressed for the whole `Warmup`, also for what listeners do to other entities (documented, `D-warmup-nested-world-events`) | question `Q-warmup-nested-world-events` |
 | `eventbuffer-copy-store` | a stored `EventBuffer` value whose list went back to the pool, was rented again or belongs to another entity gets an empty list of its own; replacing the entity's buffer with it (`CommandBuffer.Set`) leaves that buffer as it is | a stale copy's content is unknown (`EB(?)`), a copy of another entity's buffer is not run (`Q-cross-entity-copy`) |
 
+Which typed listeners an `Add` tells follows the documents of the tree as well (claim `typed-subscribed-later`): up to
+2.2.1 a pool with hooks when the `Add` starts (typed listeners, change tracking, an owning group) tells the listeners
+subscribed once the filter and world listeners ran; 2.2.2 to 2.4.0 only a pool that has typed listeners at the start does
+(CHANGELOG 2.2.2, Behaviour change); since 2.5.0 an `Add` tells the listeners subscribed when it starts that still are
+when the dispatch starts, so one subscribed during the `Add` gets its first `OnAdded` from the next one. Until this was
+modelled per version the model claimed the `OnAdded` for a pool in a group or with change tracking on every version
+(finding FC-NEW-1 of a full run, on 2.4.0 too; `corpus/T1-typed-subscribed-during-add.json` keeps its scenario: it must
+pass on every tree).
+
+2.5.0 changes one more rule (`Contract.V250`, claim `dispatch-ends-on-undo`): every
+listener hears the changes of an entity (and component type) alternately, in order, and last what the world holds. A
+change nested in the notification of another change of the same entity and key (a listener that undoes it, directly or
+from a callback further in) goes only to the listeners that heard of that one, and a notification ends once its change no
+longer holds, so the listeners after the one that undid it hear of neither. With world listeners, an `Add`, a `Remove`,
+`CreateEntity` and `CopyEntity` are notifications from the start: a filter listener (or a listener of the new entity's
+component) that undoes them tells no world listener. A listener hears the changes that happen after it subscribed (one
+subscribed during a notification is not told of that change, `OnEntityCreated` excepted, and one that never hears an
+entity's creation hears no destroy of it either); when a slot whose old entity's component removal is still being told
+is handed to a new entity, the listeners not told yet hear that removal first (the slot is the one it gets without
+listeners); a slot whose interrupted destroy left orphans is not reused until `Clear`. The model keeps the notifications in progress as the implementation does
+(the listener array each began with, the listeners it tells), also its shortcut for one listener with no notification
+of the entity in progress. Up to 2.4.0 the dispatch went on, and
+the listeners after the one that undid a change were told of it after they had been told it was undone (catalog entry
+RV4); the model follows that on those trees, as the implementation did.
+
 On 2.2.2 the model keeps every `EventBuffer` list with the entity that holds it, whether it is free and the number of
 its rent (the EventBuffer XML doc: "Every rent of a pooled list is numbered and the renting buffer keeps the number"),
 and stores values as the documents say. So fuzz-core runs on 2.2.2 what it skips on older trees: a copy of one
@@ -178,7 +203,12 @@ a dispatch that walks the live listener array). A mutant whose code 2.2.2 rewrot
 again) and `nov-eventbuffer-other-holder-222` (storing an `EventBuffer` value no longer checks which entity holds its
 list, so a copy of another entity's buffer shares that entity's list: caught only by the cross-entity copies 2.2.2
 runs, fact `cross-copy-store`). The fix mutants (W1, W6) and the regression mutant stop at 2.2.1: 2.2.2 fixed W1 and
-W6 itself and documents the behaviour the regression mutant changes. A `fix`
+W6 itself and documents the behaviour the regression mutant changes. The two dispatch mutants of the world and
+filter loops have `-250` twins for the code of 2.5.0 (`until` 2.4.0, `since` 2.5.0), and so have
+`nov-copy-dead-leaks-entity-222`, whose `CopyEntity` lines 2.5.0 rewrote, and the three mutants of the `OnAdded`
+dispatch (`nov-typed-added-live-array-222`, `rev-add-stale-ref-222`, `rev-typed-added-early-capture-222`): since 2.5.0
+an `Add` tells the typed listeners subscribed when it started (claim `typed-subscribed-later`), and
+`rev-typed-added-late-subscriber-250` rolls that back to the rule of 2.4.0 (fact `typed-subscribed-during-add`). A `fix`
 mutant (an emulated correction of W1 or W6) must make that family disappear without any new signature. A
 `regression` mutant (OnEntityCreated no longer sent for an entity that died during its creation) must come out with
 status regression only. Report:
@@ -205,7 +235,9 @@ and the consistency check holds every group to exact membership and aligned dens
 
 The motif `listeners-change` makes a world, filter or typed listener unsubscribe itself or the next listener and
 subscribe another during a dispatch; the model records the fact `listeners-changed:<kind>`, and the dispatch must go on
-over the array it captured at its start (claim `listener-snapshot`).
+over the array it captured at its start (claim `listener-snapshot`). The motif `typed-change-in-add` has a filter or
+world listener of an `Add` subscribe a typed listener of the component being added, and sometimes unsubscribe one, on a
+pool with and without a typed listener at the start (claim `typed-subscribed-later`, fact `typed-subscribed-during-add`).
 
 ## Limits
 

@@ -1,0 +1,33 @@
+Mutant: mut-autoreset-leaves-group
+Kind: bug
+Since: 2.5.0
+Version-note: rolls back a fix of 2.5.0 (CHANGELOG [Unreleased]); 2.4.0 and older trees have the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.4.0 (review of the core)
+Configs: rel, dbg
+Expect: known RV3 found
+Expect: defect throw:autoreset-group-member repro-verified
+Why: AutoReset runs after the group swap of a Remove, as in 2.4.0: when it throws, the component stays but its entity is out of the owning group
+
+diff --git a/KenseiECS/Core/ComponentPool.cs b/KenseiECS/Core/ComponentPool.cs
+--- a/KenseiECS/Core/ComponentPool.cs
++++ b/KenseiECS/Core/ComponentPool.cs
+@@ -522,14 +522,14 @@
+         // group swap and the version move come after it.
+         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         private void TakeOut(int entityIndex) {
++            var group = _ownerGroup;
++            if (group != null) {
++                group.OnRemoving(entityIndex);
++            }
++
+             var autoReset = _autoReset;
+             if (autoReset != null) {
+                 autoReset.AutoReset(ref _denseData[_sparse[entityIndex]]);
+-            }
+-
+-            var group = _ownerGroup;
+-            if (group != null) {
+-                group.OnRemoving(entityIndex);
+             }
+ 
+             var versions = _changedVersions;
