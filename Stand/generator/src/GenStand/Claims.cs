@@ -152,6 +152,10 @@ namespace KenseiStand.Generator {
                 Quote = "is this layout as well, not a chained one: without the `base.Init` call it is `KECS006`" },
             new() { Id = "layout21-call-diverted-250", Since = "2.5.0", Doc = Guide, Section = "Inheritance",
                 Quote = "does not run the base `Init` and is `KECS006` like a missing call" },
+            // 2.5.0: the base.Init call of a hand-written override of a generated Init must arrive as well (found against the
+            // 2.1 tree, which rejected every such override: the call compiled, an Init overload took it, the fields stayed null).
+            new() { Id = "kecs013-call-diverted-250", Since = "2.5.0", Doc = Guide, Section = "Inheritance",
+                Quote = "when C# binds every `base.Init` call of such an override to another `Init` overload, the generated `Init` does not run either, and that is `KECS013` as well" },
             // 2.5.0: a type the compiler cannot resolve in [Inc]/[Exc]/[Any] no longer makes the generator throw. The rule
             // behind it is universal (the generator must not fail); the claim records the sentence.
             new() { Id = "unresolved-type-250", Since = "2.5.0", Doc = Guide, Section = "What gets generated",

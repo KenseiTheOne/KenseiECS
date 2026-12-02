@@ -60,6 +60,8 @@ TITLES = {
     "copy_entity.autocopy": "CopyEntity + DestroyEntity: IAutoCopy without allocations",
     "copy_entity.eventbuffer": "CopyEntity + DestroyEntity: EventBuffer",
     "copy_entity.listeners": "CopyEntity + DestroyEntity: Listeners",
+    "snapshot.save": "WorldSerializer.Save: 256 entities into a stream that keeps its buffer, bytes per call",
+    "snapshot.load": "World.Clear + WorldSerializer.Load: the snapshot of 256 entities, bytes per call",
     "foreach.filter": "foreach over a filter (4096 matches)",
     "foreach.nested5": "5 nested foreach loops over a filter",
     "foreach.alive_entities": "foreach over World.AliveEntities",
@@ -502,11 +504,12 @@ class Report:
                 continue
             delta = r["alloc_thread"] - b["alloc_thread"]
             limit = max(MEM_REGRESSION_MIN, MEM_REGRESSION_SHARE * b["alloc_thread"])
-            d = {"runtime": r["runtime"], "types": r["types"], "filters": r["filters"], "layout": r["layout"],
+            # The row names its scenario, like the rows of "diff": the summary finds a scenario that ran by this id.
+            sid = "mem.%s.%d.%d" % (r["layout"], r["types"], r["filters"])
+            d = {"scenario": sid, "runtime": r["runtime"], "types": r["types"], "filters": r["filters"], "layout": r["layout"],
                  "target": r["alloc_thread"], "baseline": b["alloc_thread"], "delta": delta, "limit": limit}
             self.mem_diff.append(d)
             if delta > limit:
-                sid = "mem.%s.%d.%d" % (r["layout"], r["types"], r["filters"])
                 self.observe(sid, "memory")["regression"][r["runtime"]] = {
                     "target_bytes": r["alloc_thread"], "baseline_bytes": b["alloc_thread"], "delta": delta,
                     "rule": "world memory with the same N, layout and runtime not above the baseline (threshold %s B or 1%%)"

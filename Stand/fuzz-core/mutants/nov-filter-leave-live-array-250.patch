@@ -1,6 +1,11 @@
 --- a/Core/Filter.cs
 +++ b/Core/Filter.cs
-@@ -659,3 +659,3 @@
+@@ -792,3 +792,3 @@
+                 }
+-                var listener = listeners[i];
++                var listener = !entered && _listeners != null && i < _listeners.Length ? _listeners[i] : listeners[i];
+                 _notify[0].Told = i;
+@@ -875,3 +875,3 @@
                      }
 -                    var listener = listeners[i];
 +                    var listener = !entered && _listeners != null && i < _listeners.Length ? _listeners[i] : listeners[i];

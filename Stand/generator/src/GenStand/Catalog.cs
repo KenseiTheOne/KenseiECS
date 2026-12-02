@@ -466,6 +466,38 @@ namespace KenseiStand.Generator {
                 Sys("K1", "RootSystem", Mk.Pool("_a", Mk.C0, "protected")), Mk.Hand("K2", "Mid", InitKind.PublicOverride).With(c => c.BaseId = "K1"),
                 Sys("K3", "Leaf", Mk.Pool("_l", Mk.C1)).With(c => c.BaseId = "K2")), "K3");
 
+            // Found against the 2.1 tree (which rejected every override of a generated Init): the base.Init of a hand-written
+            // override is bound by C# to another Init overload declared below the first declaration of Init(World, SharedData),
+            // the generated Init never runs and the fields stay null. 2.5.0: KECS013 on the call.
+            foreach (var (tail, kind, what) in new[] {
+                ("optional", InitKind.OverloadOptional, "`Init(World, SharedData, int extra = 0)`"), ("object", InitKind.OverloadObject, "`Init(World, object)`"),
+                ("params", InitKind.OverloadParams, "`Init(World, params SharedData[])`"), ("inparam", InitKind.InParam, "`Init(in World, SharedData)`"),
+            }) {
+                yield return S("F-hand-leaf-override-call-diverted/" + tail, "hand-written leaves", $"generated base, middle {what}, hand-written leaf `public override void Init` with base.Init (the overload takes the call; 2.5.0: KECS013)", Mk.Prog("",
+                    Sys("K1", "RootSystem", Mk.Pool("_a", Mk.C0, "protected")), Mk.Hand("K2", "Helper", kind).With(c => c.BaseId = "K1"),
+                    Mk.Hand("K3", "Leaf", InitKind.PublicOverride).With(c => c.BaseId = "K2")), "K1");
+            }
+            yield return S("F-hand-leaf-override-call-diverted/lib", "hand-written leaves", "generated base with a protected [Pool] and a middle `Init(World, SharedData, int extra = 0)` in Lib, hand-written leaf override with base.Init in Main (the overload takes the call; 2.5.0: KECS013)", Mk.Prog("",
+                Sys("K1", "RootSystem", Mk.Pool("_a", Mk.C0, "protected")).At(Asm.Lib), Mk.Hand("K2", "Helper", InitKind.OverloadOptional).With(c => c.BaseId = "K1").At(Asm.Lib),
+                Mk.Hand("K3", "Leaf", InitKind.PublicOverride).With(c => c.BaseId = "K2")), "K1");
+            // C# looks the override of the middle class up at the generated base, above the overload: the overload takes the
+            // call of the leaf as well (2.5.0: KECS013 on both).
+            yield return S("F-hand-mid-override-call-diverted", "hand-written leaves", "generated base, `Init(World, object)` helper, two hand-written overrides with base.Init in a row (the overload takes both calls; 2.5.0: KECS013 on both)", Mk.Prog("",
+                Sys("K1", "RootSystem", Mk.Pool("_a", Mk.C0, "protected")), Mk.Hand("K2", "Helper", InitKind.OverloadObject).With(c => c.BaseId = "K1"),
+                Mk.Hand("K3", "Mid", InitKind.PublicOverride).With(c => c.BaseId = "K2"), Mk.Hand("K4", "Leaf", InitKind.PublicOverride).With(c => c.BaseId = "K3")), "K1");
+            // Controls: an overload that takes no call, and overloads that lose to a generated Init which is the first
+            // declaration (next to it, or above it). The compilation the generator sees has no generated Init yet and binds
+            // the call to the overload there: no KECS013 all the same.
+            yield return S("F-hand-leaf-override-generic-helper", "hand-written leaves", "control: generated base, middle `protected void Init<TX>(World, SharedData)`, hand-written leaf override with base.Init (the helper takes no call)", Mk.Prog("",
+                Sys("K1", "RootSystem", Mk.Pool("_a", Mk.C0, "protected")), Mk.Hand("K2", "Helper", InitKind.GenericHelper).With(c => c.BaseId = "K1"),
+                Mk.Hand("K3", "Leaf", InitKind.PublicOverride).With(c => c.BaseId = "K2")), "K1");
+            yield return S("F-hand-leaf-override-overload-next-to-generated", "hand-written leaves", "control: generated base that declares `Init(World, SharedData, int extra = 0)` itself, hand-written leaf override with base.Init (the generated Init, the first declaration, wins)", Mk.Prog("",
+                Sys("K1", "RootSystem", Mk.Pool("_a", Mk.C0, "protected")).With(c => c.Init = InitKind.OverloadOptional),
+                Mk.Hand("K2", "Leaf", InitKind.PublicOverride).With(c => c.BaseId = "K1")), "K1");
+            yield return S("F-hand-leaf-override-overload-above-generated", "hand-written leaves", "control: non-system base with `Init(World, object)`, generated base, hand-written leaf override with base.Init (the generated Init, declared below the overload, wins)", Mk.Prog("",
+                Mk.Hand("K1", "Helper", InitKind.OverloadObject), Sys("K2", "RootSystem", Mk.Pool("_a", Mk.C0, "protected")).With(c => c.BaseId = "K1"),
+                Mk.Hand("K3", "Leaf", InitKind.PublicOverride).With(c => c.BaseId = "K2")), "K2");
+
             // Found by the stand on 2.4.0: hand-written overrides between generated classes. The compilation the generator
             // sees has no generated Init yet, so an override of one is bound to nothing or to an Init above the generated class.
             foreach (bool calls in new[] { false, true }) {

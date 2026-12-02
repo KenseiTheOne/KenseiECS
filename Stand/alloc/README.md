@@ -33,6 +33,7 @@ of the stand run or, without one, against v2.1.1.
 | `events.*` | `OneFrame<EventBuffer<T>>` frames with and without `Prewarm`, and the documented write-back of a copy through `cb.Set` as a long run in geometric spans |
 | `invoke.*` | `Listeners.Invoke` with a static lambda, a method group, a capturing lambda, against a hand-written loop (bytes and ns) |
 | `runner.*`, `commandbuffer.playback`, `copy_entity.*`, `foreach.*`, `parallel.run` | frames of the runner, command buffers, copies, iteration, `ParallelRunner` |
+| `snapshot.save`, `snapshot.load` | `WorldSerializer.Save` of 256 entities into a stream that keeps its buffer, and `Clear` + `Load` of that snapshot: bytes per call, after the serializer's first call (its buffer since 2.5.0). The docs promise nothing here: the bytes are a contract question, more than the baseline a regression |
 | `access.*` | reads and writes of existing components in a steady frame, release and `KENSEI_DEBUG`: `World.Get`/`Has` by `Entity`, `Modify`/`MarkChanged`/`ChangedSince`, `GetSingleton`, a loop over a group's `Entities`/`Data`, `Filter.Contains` (frame-zero) |
 | `growth.first_n_pools`, `growth.first_n_filters` | the first growth of 100 pools and of 100 filters without `Reserve`: the grown arrays are expected, bytes beyond them are reported |
 | `create.first_entity_of_process`, `reserve.*` | the first `CreateEntity` of a process, and the `World.Reserve(n, n)` promise |
@@ -157,12 +158,15 @@ compared with the control run: the mutant is killed when it reports an item the 
 | `nov-debug-world-get-label` | the same class in a new place (M3 of the completeness critique) | under `KENSEI_DEBUG` `World.Get<T>(Entity)` builds its operation label on every call | `dbg`: `access.world_get_has` as a finding (frame-zero) |
 | `mut-pool-watches-growth-230`, `nov-filter-watches-growth-230` | the twins of the two above for the 2.3.0 growth report (`ReportGrowth`); the originals stop at 2.2.2 | the type name / description built on every growth, reported or not | as the originals |
 | `nov-filter-created-after-reserve-230` | the same class in a new place (2.3.0) | a filter created after its types were reserved is not reserved by them | `rel`: `reserve.entities_hot_types` as a finding |
+| `nov-snapshot-buffer-per-call-250` | the same class in a new place (2.5.0) | `WorldSerializer` allocates its 16 KB buffer for every `Save` and `Load` instead of taking the one it keeps | `rel`: a regression in `snapshot.save` or `snapshot.load` |
 | `nov-unreserved-growth-counted-230` | the same class in a new place (2.3.0) | the growth of a pool nothing reserved is counted in `GrowthsAfterReserve` once the world reserved its slots | `dbg`: `reserve.unreserved_type_grows` as a finding (counter) |
 
 ## Output
 
 `Stand/out/reports/alloc/<flavor>-<rel|dbg>/report.md`, `report.json` (`findings`, `regressions`,
-`contract_questions`, `documented`, `watchlist`, `contract_profile`, `promise_drift`, the difference table)
+`contract_questions`, `documented`, `watchlist`, `contract_profile`, `promise_drift`, the difference tables: `diff`,
+one row per scenario that ran, and `memory_diff`, one row per world-memory scenario with its id in `scenario`,
+`mem.<layout>.<types>.<filters>`; the summary reads both to tell a scenario that ran from one that did not)
 and `repro/<id>/`: a console program with a `.csproj` that compiles the KenseiECS sources of the tree
 (`dotnet run -c Release --project <csproj>`), built and run once by the stand to check that it reproduces
 the number. `--ci-parity` writes `<flavor>-ci/`.

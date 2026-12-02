@@ -294,6 +294,8 @@ namespace KenseiStand.Generator {
                                 Message = $"{string.Join(", ", unexpected)} on the hand-written class {c.Plain}, which has no injected fields" +
                                           (only13 ? " and does not override a generated Init without base.Init" : "") + $": {mine.First(d => unexpected.Contains(d.Id)).Message}",
                                 Doc = only13 ? DocKecs013 : DocDiagnosticsTable, Claim = only13 ? "kecs013" : ClaimDiagnostics,
+                                // A KECS013 on a class that writes the call says where the call goes (2.5.0): a mechanism of its own.
+                                Place = only13 && Contract.HandCallsBase(p, c) ? "hand:calls-base" : null,
                             });
                         }
                         break;
@@ -477,6 +479,16 @@ namespace KenseiStand.Generator {
                     if (e.Kind == ExpKind.Hand && contract.Kecs013Site(c) == "expected"
                         && !(reportedBy.TryGetValue(c.Id, out var mine) && mine.Any(d => d.Id == "KECS013"))) {
                         var target = contract.OverriddenGenerated(c);
+                        if (contract.Kecs013Mechanism(c) == "call-diverted") {
+                            var taker = contract.DivertedBy(c, out _);
+                            result.Add(new Violation {
+                                Rule = "R-MISSING-WARNING", Class = "missing-diagnostic", Severity = "medium", ClassId = c.Id,
+                                Key = "MISSINGWARN|KECS013|call-diverted",
+                                Message = $"{c.Plain} overrides the generated Init of {target?.Plain} and calls base.Init(world, shared), which C# binds to {taker?.Plain}'s {taker?.Init} overload, and the build has no KECS013: the base fields stay null and the base OnInit is skipped without a word",
+                                Doc = DocKecs013Diverted, Claim = "kecs013-call-diverted-250",
+                            });
+                            continue;
+                        }
                         result.Add(new Violation {
                             Rule = "R-MISSING-WARNING", Class = "missing-diagnostic", Severity = "medium", ClassId = c.Id,
                             Key = "MISSINGWARN|KECS013|" + (target != null && target.Asm != c.Asm ? "other-assembly" : "same-assembly"),
@@ -507,6 +519,8 @@ namespace KenseiStand.Generator {
         }
 
         private const string DocKecs013 = "docs/guides/source-generator.md 2.2.2, Inheritance: 'an override of a generated Init without that call leaves the base fields null and skips the base OnInit, which is the warning KECS013'";
+
+        private const string DocKecs013Diverted = "docs/guides/source-generator.md 2.5.0, Inheritance: 'The call must arrive as well: when C# binds every base.Init call of such an override to another Init overload, the generated Init does not run either, and that is KECS013 as well, reported on the call'";
 
         private const string DocHook222 = "docs/guides/source-generator.md 2.2.2, A base with its own OnInit: 'The generated part then declares no partial void OnInit over it (that would hide the hook). Override the hook, and it runs once, after the derived fields are filled'";
 
@@ -826,6 +840,19 @@ namespace KenseiStand.Generator {
                     // re-implementation): not the generator's business, unless a base call was lost.
                     bool callsBase = Contract.HandCallsBase(p, breaker);
                     bool captured = events.Any(e => e.Tag.StartsWith("InitO:"));
+                    var taker = callsBase && captured && Contract.IsOverrideKind(breaker.Init) && missing.IsGenerated ? contract.DivertedBy(breaker, out _) : null;
+                    if (taker != null && events.Any(e => e.Tag == "InitO:" + taker.Id) && !contract.Kecs013Diverted && !reported(breaker)) {
+                        // The program's own base.Init landed in an Init overload (C# binding the stand reproduces on purpose) and
+                        // the generated Init above never ran. Up to 2.4.0 the documents ask for KECS013 only where the call is
+                        // missing ("also syntactic"): a contract question. 2.5.0 promises the warning (R-MISSING-WARNING).
+                        result.Add(new Violation {
+                            Rule = "R-FIELDS-NULL", Class = "silent-non-injection", Severity = "question", ClassId = breaker.Id, RunId = leaf.Id,
+                            Key = "NULLQ|diverted|hand-override",
+                            Message = $"{breaker.Plain}.Init calls base.Init(world, shared), which C# binds to {taker.Plain}'s {taker.Init} overload, so {missingWhat} never runs.{nullText} " +
+                                      "C# binding of the program's own call; the documents of this tree give KECS013 only to an override without a base.Init call.",
+                            Doc = DocKecs013,
+                        });
+                    }
                     if (callsBase && !captured) {
                         result.Add(new Violation {
                             Rule = "R-CHAIN-BROKEN", Class = "silent-non-injection", Severity = "high", ClassId = breaker.Id, RunId = leaf.Id,

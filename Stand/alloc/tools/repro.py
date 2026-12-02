@@ -395,6 +395,26 @@ T["foreach.nested5"] = dict(
     steady="long n = 0;\nforeach (int a in F) foreach (int b in F) foreach (int c in F) foreach (int d in F) foreach (int e in F) n += a + b + c + d + e;\nSum += n;",
     warmup=40, ops=20)
 
+SNAPSHOT_SETUP = """W = new World();
+for (int i = 0; i < 256; i++) { var e = W.CreateEntity(new Pos { X = i }); W.Add(e, new Vel { X = 1 }); if (i % 2 == 0) W.Add(e, new Carrier { V = i }); }
+S = new WorldSerializer();
+S.Register<Pos>(); S.Register<Vel>(); S.Register<Carrier>();
+Stream = new System.IO.MemoryStream(1 << 16);
+"""
+SNAPSHOT_FIELDS = "    static World W;\n    static WorldSerializer S;\n    static System.IO.MemoryStream Stream;\n"
+T["snapshot.save"] = dict(
+    note="The docs promise nothing about what a Save allocates: the bytes per call are a question, more than the baseline a regression.",
+    fields=SNAPSHOT_FIELDS,
+    setup=SNAPSHOT_SETUP + "for (int i = 0; i < 4; i++) Op();   // the serializer's first call (its buffer since 2.5.0) outside the windows",
+    steady="Stream.Position = 0;\nStream.SetLength(0);\nS.Save(W, Stream);",
+    warmup=200, ops=100)
+T["snapshot.load"] = dict(
+    note="The docs promise nothing about what a Load allocates: the bytes per call are a question, more than the baseline a regression.",
+    fields=SNAPSHOT_FIELDS,
+    setup=SNAPSHOT_SETUP + "S.Save(W, Stream);\nfor (int i = 0; i < 4; i++) Op();   // the serializer's first call (its buffer since 2.5.0) outside the windows",
+    steady="W.Clear();\nStream.Position = 0;\nS.Load(W, Stream);",
+    warmup=200, ops=100)
+
 T["foreach.alive_entities"] = dict(
     note="Expected (World.cs): enumerating AliveEntities is zero-allocation.",
     fields="    static World W;\n    static Entity[] E;\n    static long Sum;\n",

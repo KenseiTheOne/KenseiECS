@@ -1,0 +1,15 @@
+Mutant: override-call-diverted-silent-250
+Kind: bug
+Since: 2.5.0
+Version-note: KECS013 for a base.Init call that another Init overload takes exists from 2.5.0
+Expect: R-MISSING-WARNING
+Why: Rollback of a 2.5.0 diagnostic (NF13): a hand-written override of a generated Init whose base.Init(world, shared) C# binds to another Init overload counts as an override that calls base.Init, no KECS013, and the generated Init never runs, as up to 2.4.0 (guide 2.5.0: 'when C# binds every base.Init call of such an override to another Init overload, the generated Init does not run either, and that is KECS013 as well').
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -690,5 +690,5 @@
+                     }
+-                    var diverted = DivertedBaseInitCall(symbol);
++                    (MemberAccessExpressionSyntax Call, IMethodSymbol Taker, bool FitsInit) diverted = default;
+                     if (diverted.Taker != null) {

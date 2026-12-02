@@ -28,7 +28,8 @@ namespace KenseiECS.Generators {
     /// that cannot be overridden, a class that lists IInitSystem itself keeps the 2.1 layout (its
     /// own Init re-implements the interface, and its OnInit must call base.Init, KECS006 otherwise).
     /// A hand-written override of a generated Init that does not call base.Init is a warning
-    /// (KECS013). When the class or a base already has an OnInit(World, SharedData) of its own
+    /// (KECS013), and so is one whose base.Init calls all go to other Init overloads, as C# binds them
+    /// once the generated Init exists. When the class or a base already has an OnInit(World, SharedData) of its own
     /// (for example the virtual hook of a hand-written base), no partial OnInit is declared over it;
     /// an override of such a hook is called by the generated Init unless the chained base Init
     /// calls it (a generated base is followed to what its own generated Init calls).
@@ -110,6 +111,12 @@ namespace KenseiECS.Generators {
         private static readonly DiagnosticDescriptor OverrideSkipsGeneratedInit = new(
             "KECS013", "Override of a generated Init does not call base.Init",
             "Class '{0}' overrides Init without calling base.Init(world, shared), so the generated Init of '{1}' never runs: its injected fields stay null and its OnInit is skipped; call base.Init(world, shared) from the override",
+            "KenseiECS", DiagnosticSeverity.Warning, true);
+
+        // The same warning for a call that is written and goes elsewhere. {2} the overload C# binds it to, {3} the remedy.
+        private static readonly DiagnosticDescriptor OverrideCallDiverted = new(
+            "KECS013", "Override of a generated Init does not call base.Init",
+            "Class '{0}' overrides Init, but its base.Init call goes to another Init overload, {2}, not to Init(World, SharedData), so the generated Init of '{1}' never runs: its injected fields stay null and its OnInit is skipped; {3}",
             "KenseiECS", DiagnosticSeverity.Warning, true);
 
         // KECS014-016: a field that carries an injection attribute which the generated Init does
@@ -446,7 +453,7 @@ namespace KenseiECS.Generators {
                         }
                         // The call is there, but C# binds it to another Init overload of a class in between
                         // (Init(in World, SharedData), Init(World, object), ...): the base Init still never runs.
-                        var taker = OverloadTakingBaseInitCalls(symbol);
+                        var taker = DivertedBaseInitCall(symbol).Taker;
                         if (taker != null) {
                             Fail(plan, current, $"{problem}, and '{symbol.Name}' lists IInitSystem itself, so its generated Init replaces the base Init, which then runs only through a base.Init(world, shared) call in OnInit; the call written in '{symbol.Name}' goes to another Init overload, {taker.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat)}, so '{current.Name}.Init' never runs; rename that overload");
                             return;
@@ -621,33 +628,12 @@ namespace KenseiECS.Generators {
             }
 
             /// <summary>
-            /// The 2.1 layout needs a <c>base.Init(world, shared)</c> call in the class. When every such call
-            /// the class writes is bound by C# to an Init that is not Init(World, SharedData) (an overload of a
-            /// class in between takes the call, as it would take a generated one), returns that overload;
-            /// null when a call reaches an Init(World, SharedData) or cannot be judged (it does not bind, or
-            /// <c>base.Init</c> is not called but only named).
-            /// </summary>
-            private IMethodSymbol OverloadTakingBaseInitCalls(INamedTypeSymbol type) {
-                IMethodSymbol taker = null;
-                foreach (var access in BaseInitAccesses(type)) {
-                    if (!(access.Parent is InvocationExpressionSyntax invocation)) {
-                        return null;
-                    }
-                    var model = _context.Compilation.GetSemanticModel(access.SyntaxTree);
-                    if (!(model.GetSymbolInfo(invocation).Symbol is IMethodSymbol called) || IsInitSignature(called)) {
-                        return null;
-                    }
-                    taker ??= called;
-                }
-                return taker;
-            }
-
-            /// <summary>
             /// KECS013: a hand-written class without injected fields whose <c>override</c> of
             /// Init(World, SharedData) ends up overriding a generated Init (directly or through
             /// hand-written overriding intermediates) and has no <c>base.Init</c> in its own
-            /// declarations. Like KECS012 the check is syntactic. A generated Init from another
-            /// assembly is recognised by injected fields visible there (protected or public).
+            /// declarations, or whose <c>base.Init</c> calls all go to other Init overloads
+            /// (<see cref="DivertedBaseInitCall"/>). A generated Init from another assembly is
+            /// recognised by injected fields visible there (protected or public).
             /// </summary>
             public void CheckHandWrittenOverride(INamedTypeSymbol symbol) {
                 if (GetPlan(symbol) != null) {
@@ -659,11 +645,115 @@ namespace KenseiECS.Generators {
                         continue;
                     }
                     var root = GeneratedInitBelow(symbol);
-                    if (root != null && !CallsBaseInit(symbol)) {
+                    if (root == null) {
+                        return;
+                    }
+                    if (!CallsBaseInit(symbol)) {
                         _context.ReportDiagnostic(Diagnostic.Create(OverrideSkipsGeneratedInit, method.Locations[0], symbol.Name, root.Name));
+                        return;
+                    }
+                    var diverted = DivertedBaseInitCall(symbol);
+                    if (diverted.Taker != null) {
+                        _context.ReportDiagnostic(Diagnostic.Create(OverrideCallDiverted, diverted.Call.GetLocation(), symbol.Name, root.Name,
+                            diverted.Taker.ToDisplayString(SymbolDisplayFormat.CSharpShortErrorMessageFormat),
+                            diverted.FitsInit ? "rename that overload" : "call base.Init(world, shared) as well"));
                     }
                     return;
                 }
+            }
+
+            /// <summary>
+            /// A hand-written override of a generated Init must reach it with a <c>base.Init</c> call, and so
+            /// must the OnInit of a class in the 2.1 layout reach the Init it replaces. When every such call
+            /// the class writes is bound by C# to an Init that is not Init(World, SharedData), returns the
+            /// first of them with the overload that takes it (an Init overload of a class in between, or of
+            /// the base itself when its Init is an override: C# looks an override up at the class that first
+            /// declares the method, so an applicable overload declared further down wins), and whether the
+            /// arguments would fit Init(World, SharedData), so that renaming the overload repairs the call.
+            /// Nothing is returned when a call reaches an Init(World, SharedData) or cannot be judged (it does
+            /// not bind, or <c>base.Init</c> is not called but only named).
+            /// </summary>
+            /// <remarks>
+            /// The compilation the generator sees has no generated Init yet and binds these calls differently
+            /// from the compiler: to an overload that the generated Init will beat (one next to a generated
+            /// first declaration, or above it), or to a hand-written override that it takes for a first
+            /// declaration, while C# will look it up at the generated base, above an overload that then wins.
+            /// The calls are therefore bound in that compilation plus the Init of every generated base of the
+            /// class (<see cref="WithGeneratedInitsOfBases"/>): the answer is the compiler's own, for any
+            /// overload and any arguments. Without a method named Init other than Init(World, SharedData) in
+            /// a base, no call can be taken and nothing is bound.
+            /// </remarks>
+            private (MemberAccessExpressionSyntax Call, IMethodSymbol Taker, bool FitsInit) DivertedBaseInitCall(INamedTypeSymbol type) {
+                if (!InheritsInitOverload(type)) {
+                    return default;
+                }
+                (MemberAccessExpressionSyntax Call, IMethodSymbol Taker, bool FitsInit) first = default;
+                Compilation completed = null;
+                foreach (var access in BaseInitAccesses(type)) {
+                    if (!(access.Parent is InvocationExpressionSyntax invocation)) {
+                        return default;
+                    }
+                    completed ??= WithGeneratedInitsOfBases(type);
+                    var model = completed.GetSemanticModel(access.SyntaxTree);
+                    if (!(model.GetSymbolInfo(invocation).Symbol is IMethodSymbol called) || IsInitSignature(called)) {
+                        return default;
+                    }
+                    if (first.Taker == null) {
+                        first = (access, called, FitsInitArguments(model, invocation));
+                    }
+                }
+                return first;
+            }
+
+            // Whether a base of <type> declares a method named Init that is not an Init(World, SharedData).
+            private static bool InheritsInitOverload(INamedTypeSymbol type) {
+                int guard = 0;
+                for (var current = type.BaseType; current != null && current.SpecialType != SpecialType.System_Object && guard < 256; current = current.BaseType, guard++) {
+                    if (current.GetMembers("Init").OfType<IMethodSymbol>().Any(m => !IsInitSignature(m))) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            // The compilation with the generated file of every base of <type> that gets one, as the compiler
+            // will see them; the compilation itself when no base gets one (the generated bases of another
+            // assembly already have their Init).
+            private Compilation WithGeneratedInitsOfBases(INamedTypeSymbol type) {
+                var trees = new List<SyntaxTree>();
+                var options = _context.ParseOptions as CSharpParseOptions;
+                int guard = 0;
+                for (var current = type.BaseType; current != null && current.SpecialType != SpecialType.System_Object && guard < 256; current = current.BaseType, guard++) {
+                    if (!IsInSource(current) || !HasInjectedFields(current)) {
+                        continue;
+                    }
+                    var basePlan = GetPlan(current);
+                    if (basePlan != null && basePlan.Ok) {
+                        trees.Add(CSharpSyntaxTree.ParseText(SourceText.From(Render(basePlan), Encoding.UTF8), options));
+                    }
+                }
+                return trees.Count == 0 ? _context.Compilation : _context.Compilation.AddSyntaxTrees(trees);
+            }
+
+            // Whether the arguments of <invocation> are a World and a SharedData by position, as
+            // Init(World, SharedData) takes them.
+            private bool FitsInitArguments(SemanticModel model, InvocationExpressionSyntax invocation) {
+                var arguments = invocation.ArgumentList.Arguments;
+                var compilation = model.Compilation;
+                var expected = new[] { compilation.GetTypeByMetadataName("KenseiECS.World"), compilation.GetTypeByMetadataName("KenseiECS.SharedData") };
+                if (arguments.Count != 2 || expected[0] == null || expected[1] == null) {
+                    return false;
+                }
+                for (int i = 0; i < 2; i++) {
+                    if (arguments[i].NameColon != null || !arguments[i].RefKindKeyword.IsKind(SyntaxKind.None)) {
+                        return false;
+                    }
+                    var conversion = model.ClassifyConversion(arguments[i].Expression, expected[i]);
+                    if (!conversion.Exists || !conversion.IsImplicit) {
+                        return false;
+                    }
+                }
+                return true;
             }
 
             // The class whose generated Init an Init override in <symbol> ends up overriding, or null.
@@ -1226,8 +1316,13 @@ namespace KenseiECS.Generators {
         }
 
         private static void Emit(GeneratorExecutionContext context, Plan plan, string hintName) {
+            FaultForTests("emit", plan.Symbol);
+            context.AddSource(hintName, SourceText.From(Render(plan), Encoding.UTF8));
+        }
+
+        // The generated file of a class: its partial declaration with Init.
+        private static string Render(Plan plan) {
             var symbol = plan.Symbol;
-            FaultForTests("emit", symbol);
             var sb = new StringBuilder();
             sb.AppendLine("// <auto-generated by KenseiECS.Generators />");
             sb.AppendLine("#nullable disable");
@@ -1289,7 +1384,7 @@ namespace KenseiECS.Generators {
                 sb.AppendLine($"{Pad(indent)}}}");
             }
 
-            context.AddSource(hintName, SourceText.From(sb.ToString(), Encoding.UTF8));
+            return sb.ToString();
         }
 
         /// <summary>

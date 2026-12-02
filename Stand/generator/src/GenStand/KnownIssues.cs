@@ -4,7 +4,7 @@ using System.Linq;
 
 namespace KenseiStand.Generator {
     /// <summary>
-    /// Issues known from the 2.2.0 review (GN1-GN8) and found by the stand (NF1-NF12), recognised by
+    /// Issues known from the 2.2.0 review (GN1-GN8) and found by the stand (NF1-NF13), recognised by
     /// the mechanism and the place of a violation: rule and key (keys carry the mechanism, see
     /// <see cref="Oracle.CrashMechanism"/>) and, where one diagnostic code stands for several mechanisms,
     /// the layout shape of the class (<see cref="Violation.Place"/>), so that the same code in another
@@ -84,7 +84,8 @@ namespace KenseiStand.Generator {
                 Title = "Windows review G-3: a hand-written override of a generated Init without base.Init compiles silently (2.1.1 failed with CS0506) and the base fields stay null: a lost compiler signal (a regression on 2.2.0/2.2.1; 2.2.2 gives the warning KECS013, whose absence is a defect and, over a base in another assembly with only private injected fields, documented)",
                 Witnesses = new[] { "F-hand-leaf-override-nobase", "F-hand-mid-override-nobase", "F-hand-leaf-override-nobase-lib-protected", "F-hand-leaf-override-nobase-lib-private" },
                 // 2.2.2 brings the signal back as the warning KECS013: its absence where documented is GN8 again.
-                Match = v => (v.Rule == "R-LOST-SIGNAL" && v.Key == "LOSTSIGNAL|drop-PublicOverrideNoBase") || v.Rule == "R-MISSING-WARNING",
+                // A call that is written and goes to an overload is NF13.
+                Match = v => (v.Rule == "R-LOST-SIGNAL" && v.Key == "LOSTSIGNAL|drop-PublicOverrideNoBase") || (v.Rule == "R-MISSING-WARNING" && !v.Key.EndsWith("|call-diverted")),
             },
         };
 
@@ -163,6 +164,13 @@ namespace KenseiStand.Generator {
                 Title = "A type in [Inc], [Exc] or [Any] that the compilation cannot resolve when the generator runs (a typo, or a component that another source generator adds), in the usual params form [Inc(typeof(X))]: the generator throws (InvalidOperationException: TypedConstant is not an array), CS8785, and no system of the assembly gets its Init (2.4.0 and older)",
                 Witnesses = new[] { "F-late-type-inc", "F-late-type-mixed" },
                 Match = v => v.Rule is "R-CRASH" or "R-FIELDS-NULL" && v.Key.EndsWith("|unresolved-type"),
+            },
+            new KnownIssue {
+                Id = "NF13", Severity = "high",
+                Title = "A hand-written override of a generated Init whose base.Init(world, shared) is bound by C# to another Init overload (Init(World, SharedData, int extra = 0), Init(World, object), ... in a class between, or in the generated base when its Init is an override): the override looks right, the generated Init never runs and the base fields stay null without a diagnostic (since 2.2.0; a lost compiler signal against the 2.1 line, a contract question up to 2.4.0, whose KECS013 looks only for a base.Init in the class; 2.5.0 reports KECS013 on the call)",
+                Witnesses = new[] { "F-hand-leaf-override-call-diverted/optional", "F-hand-leaf-override-call-diverted/object", "F-hand-leaf-override-call-diverted/params", "F-hand-mid-override-call-diverted", "F-hand-leaf-override-call-diverted/lib" },
+                Match = v => v.Key == "NULLQ|diverted|hand-override" || v.Key == "MISSINGWARN|KECS013|call-diverted"
+                    || (v.Rule == "R-LOST-SIGNAL" && v.Key is "LOSTSIGNAL|drop-PublicOverride" or "LOSTSIGNAL|drop-SealedOverride"),
             },
         };
 

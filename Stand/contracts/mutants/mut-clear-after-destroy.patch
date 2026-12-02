@@ -1,5 +1,7 @@
 Mutant: mut-clear-after-destroy
 Kind: bug
+Until: 2.4.0
+Version-note: World.Clear up to 2.4.0; 2.5.0 added lines after the check, mut-clear-after-destroy-250 is the same mutant there
 Class: revert of a 2.2.1 fix (G2)
 Configs: rel, dbg
 Expect: known G2 found

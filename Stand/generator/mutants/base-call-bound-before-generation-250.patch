@@ -1,0 +1,15 @@
+Mutant: base-call-bound-before-generation-250
+Kind: bug
+Since: 2.5.0
+Version-note: the base.Init calls of a hand-written override are judged from 2.5.0
+Expect: R-FALSE-KECS, R-MISSING-WARNING
+Why: The base.Init calls are bound in the compilation the generator sees, which has no generated Init yet, instead of the compilation with the generated code: an overload next to a generated first declaration looks as if it took the call (a false KECS013), and a hand-written override looks like a first declaration, so the overload that C# gives the call to further up is missed (no KECS013).
+
+diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Generators/SystemInjectionGenerator.cs
+--- a/KenseiECS.Generators/SystemInjectionGenerator.cs
++++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
+@@ -740,5 +740,5 @@
+                     }
+-                    completed ??= WithGeneratedInitsOfBases(type);
++                    completed ??= _context.Compilation;
+                     var model = completed.GetSemanticModel(access.SyntaxTree);

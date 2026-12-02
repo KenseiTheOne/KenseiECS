@@ -1,0 +1,21 @@
+Mutant: mut-load-keeps-unannounced
+Kind: bug
+Since: 2.5.0
+Version-note: rolls back a fix of the 2.5.0 work itself (the record of the creations a world has not announced is new in 2.5.0); 2.4.0 and older trees announce every destroy and have no such code
+Class: a rollback of a fix made after 2.4.0 (review of the listener dispatch of 2.5.0)
+Configs: rel, dbg
+Expect: known C-ROLLBACK-DESTROY found
+Expect: defect rollback:announced-entity-destroyed repro-verified
+Why: WorldSerializer.Load keeps the records of the creations the world has not announced: the restored generations give the next entity in the slot of a CreateEntity that a listener made throw the recorded handle, and world listeners hear its OnEntityCreated and no OnEntityDestroyed
+
+diff --git a/KenseiECS/Core/Serialization/WorldSerializer.cs b/KenseiECS/Core/Serialization/WorldSerializer.cs
+--- a/KenseiECS/Core/Serialization/WorldSerializer.cs
++++ b/KenseiECS/Core/Serialization/WorldSerializer.cs
+@@ -326,7 +326,6 @@
+             try {
+                 // The world has no entity, and the restored generations may give a new entity the
+                 // handle of one a failed CreateEntity left recorded as never announced.
+-                world.DropUnannounced();
+                 Array.Clear(restored, 0, restored.Length);
+                 const int pair = 2 * sizeof(int);
+                 int entitiesLeft = aliveCount;

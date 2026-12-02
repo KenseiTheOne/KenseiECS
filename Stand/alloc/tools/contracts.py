@@ -189,6 +189,8 @@ def zero_with_pattern(pid, pattern):
 
 FIRST_CALL = ("the docs neither include nor exclude the first call of a process, which creates static state "
               "(EcsProfiler's event buffer under KENSEI_DEBUG); the package tests warm up before measuring")
+SNAPSHOT_CALL = ("the docs say nothing about what WorldSerializer.Save or Load allocates per call (a writer or a reader, "
+                 "the names of the component types it reads)")
 BEYOND_ARRAYS = ("the docs allow allocations when a pool or filter grows, but do not say what a growth allocates "
                  "beyond the grown arrays")
 
@@ -232,6 +234,9 @@ RULES = {
     "copy_entity.autocopy": _r(zero(GENERAL_ZERO)),
     "copy_entity.eventbuffer": _r([zero(EVENTS_ZERO), zero(GENERAL_ZERO)]),
     "copy_entity.listeners": _r(documented(LISTENERS_COPY_DOCUMENTED)),
+    # A Save or a Load is not a frame: no promise covers what one call allocates, more than the baseline is a regression.
+    "snapshot.save": _r(question(None, SNAPSHOT_CALL)),
+    "snapshot.load": _r(question(None, SNAPSHOT_CALL)),
     "foreach.filter": _r(zero(FILTER_ZERO)),
     "foreach.nested5": _r(zero(FILTER_ZERO)),
     "foreach.alive_entities": _r(zero(ALIVE_ZERO)),

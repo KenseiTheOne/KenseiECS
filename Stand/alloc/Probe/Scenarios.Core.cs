@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using KenseiECS;
 
 namespace KenseiStand.Alloc.Probe {
@@ -37,6 +38,8 @@ namespace KenseiStand.Alloc.Probe {
                 new CopyEntityScenario(CopyKind.AutoCopy),
                 new CopyEntityScenario(CopyKind.EventBuffer),
                 new CopyEntityScenario(CopyKind.Listeners),
+                new SnapshotScenario(load: false),
+                new SnapshotScenario(load: true),
                 new ForeachFilter(),
                 new ForeachNested(),
                 new ForeachAliveEntities(),
@@ -571,6 +574,79 @@ namespace KenseiStand.Alloc.Probe {
             var op = new Copy { W = world, Source = source };
             r.FirstBytes = Census.Once(ref op, r, world, typeof(EvCopy));
             Steady(s, r, ref op);
+        }
+    }
+
+    // ==================================================================
+    // WorldSerializer
+    // ==================================================================
+
+    /// <summary>
+    /// WorldSerializer.Save of a world of 256 entities (Pos and Vel on every one, Carrier on every second) into a
+    /// MemoryStream that keeps its buffer, or Clear + Load of that snapshot into the same world (a rollback).
+    /// The serializer has saved and loaded before the windows: what its first call allocates once (since 2.5.0 the
+    /// buffer its raw records go through) is not in them. The docs say nothing about what a Save or a Load
+    /// allocates, so the bytes per call are a question for the contract, and more than the baseline a regression.
+    /// </summary>
+    public sealed class SnapshotScenario : Scenario {
+        private readonly bool _load;
+
+        public SnapshotScenario(bool load) {
+            _load = load;
+        }
+
+        public override string Id => _load ? "snapshot.load" : "snapshot.save";
+
+        private struct Save : IAllocOp {
+            public World W;
+            public WorldSerializer S;
+            public MemoryStream Stream;
+            public void Invoke() {
+                Stream.Position = 0;
+                Stream.SetLength(0);
+                S.Save(W, Stream);
+            }
+        }
+
+        private struct Load : IAllocOp {
+            public World W;
+            public WorldSerializer S;
+            public MemoryStream Stream;
+            public void Invoke() {
+                W.Clear();
+                Stream.Position = 0;
+                S.Load(W, Stream);
+            }
+        }
+
+        public override void Run(Settings s, Result r) {
+            const int count = 256;
+            var world = new World();
+            for (int i = 0; i < count; i++) {
+                var e = world.CreateEntity(new Pos { X = i });
+                world.Add(e, new Vel { X = 1 });
+                if (i % 2 == 0) {
+                    world.Add(e, new Carrier { V = i });
+                }
+            }
+            var serializer = new WorldSerializer();
+            serializer.Register<Pos>();
+            serializer.Register<Vel>();
+            serializer.Register<Carrier>();
+            var stream = new MemoryStream(1 << 16);
+            r.Set("entities", count);
+            if (_load) {
+                serializer.Save(world, stream);
+                r.Set("snapshot_bytes", stream.Length);
+                var op = new Load { W = world, S = serializer, Stream = stream };
+                AllocMeter.Warm(ref op, 4);
+                Steady(s, r, ref op, 20);
+            } else {
+                var op = new Save { W = world, S = serializer, Stream = stream };
+                AllocMeter.Warm(ref op, 4);
+                r.Set("snapshot_bytes", stream.Length);
+                Steady(s, r, ref op, 20);
+            }
         }
     }
 

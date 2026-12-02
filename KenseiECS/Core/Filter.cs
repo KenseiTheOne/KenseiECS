@@ -98,6 +98,21 @@ namespace KenseiECS {
         private NotifyFrame[] _notify;
         private int _notifyDepth;
 
+        // A notification that is not nested in another is not written to _notify at once: while nothing
+        // looks for it, it is kept in these fields (pending). It stands for the frame _notify[0] would
+        // hold: its entity and the position of the listener being told, no Base and no Listeners;
+        // PostPending writes exactly that frame.
+        // The rule that keeps this unobservable: whatever reads the notifications in progress, begins
+        // another one, changes the listeners, or takes the pending notification's entity out of the
+        // filter or puts it back without a notification, posts it first. So while a notification is
+        // still pending, the entity is where the notification says and its listeners are the ones
+        // subscribed when it began: they are told without a look at the filter between them.
+        // The places that post: Notify (every notification begun while one is in progress),
+        // KeepNotifiedArray (listeners), SetMemberQuietly and Clear (membership without a notification).
+        private bool _pending;
+        private int _pendingEntity;
+        private int _pendingTold;
+
         // The highest count passed to Reserve, and the reserve taken from the reserves of the filter's
         // component types (World.DerivedFilterReserve). The filter is reserved for the larger one. Read
         // when the filter or one of its types is reserved and when the world reserves entity slots,
@@ -359,6 +374,9 @@ namespace KenseiECS {
         // The listener array is about to be replaced: the notifications in progress that tell the
         // current one keep it.
         private void KeepNotifiedArray(IFilterListener[] current) {
+            if (_pending) {
+                PostPending();
+            }
             for (int f = 0; f < _notifyDepth; f++) {
                 if (_notify[f].Base == null) {
                     _notify[f].Base = current;
@@ -396,7 +414,7 @@ namespace KenseiECS {
 
             var listeners = _listeners;
             if (listeners != null) {
-                Notify(listeners, entityIndex, true);
+                NotifyEntered(listeners, entityIndex);
                 return true;
             }
             return false;
@@ -451,7 +469,7 @@ namespace KenseiECS {
 
             var listeners = _listeners;
             if (listeners != null) {
-                Notify(listeners, entityIndex, false);
+                NotifyLeft(listeners, entityIndex);
                 return true;
             }
             return false;
@@ -463,6 +481,10 @@ namespace KenseiECS {
         // notifications of the change. No user code runs while the listeners are set aside.
         [MethodImpl(MethodImplOptions.NoInlining)]
         internal void SetMemberQuietly(int entityIndex, bool member) {
+            // The entity enters or leaves without a notification.
+            if (_pending) {
+                PostPending();
+            }
             var listeners = _listeners;
             _listeners = null;
 #if KENSEI_DEBUG
@@ -487,6 +509,10 @@ namespace KenseiECS {
 
         /// <summary> Remove all entities from filter. Used by World.Clear(). Fires no listener events. </summary>
         internal void Clear() {
+            // Every entity leaves without a notification.
+            if (_pending) {
+                PostPending();
+            }
             var entities = _denseEntities;
             var pages = _sparsePages;
             for (int i = 1; i <= _count; i++) {
@@ -541,6 +567,8 @@ namespace KenseiECS {
 #if KENSEI_DEBUG
             private readonly int _debugDepth;
             private readonly int _debugEpoch;
+            // Dispose has ended this enumerator's part of the removal-during-iteration checks.
+            private bool _debugDisposed;
 #endif
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -550,6 +578,7 @@ namespace KenseiECS {
                 _index = filter._count + 1;  // start past the last 1-based slot
                 _current = 0;
 #if KENSEI_DEBUG
+                _debugDisposed = false;
                 _debugEpoch = filter._debugGuardEpoch;
                 _debugDepth = filter._debugIterators++;
                 if (_debugDepth == filter._debugCursors.Length) {
@@ -621,8 +650,17 @@ namespace KenseiECS {
 #if KENSEI_DEBUG
             /// <summary> Ends the iteration for the removal-during-iteration checks. Called by <c>foreach</c>. </summary>
             public void Dispose() {
+                // A second Dispose of the same enumerator ends nothing more: it would take the guard
+                // of another loop over the filter, or leave the count of running loops below zero
+                // (the next GetEnumerator would then fail, and World.NextTick report "-1 enumerators").
+                if (_debugDisposed) {
+                    return;
+                }
+                _debugDisposed = true;
                 // An enumerator whose guard the world released (never disposed in time) owns no cursor.
-                if (_debugEpoch == _filter._debugGuardEpoch) {
+                // The count is not taken below zero either way: a copy of a disposed enumerator
+                // (a struct) does not know it was disposed.
+                if (_debugEpoch == _filter._debugGuardEpoch && _filter._debugIterators > 0) {
                     _filter._debugIterators--;
                 }
             }
@@ -651,8 +689,132 @@ namespace KenseiECS {
         // the state of the entity before the exception goes on (World.SettleAfterListenerThrew): the
         // handler is here, in the one place that calls the listeners, and not in the world's Add and
         // Remove paths.
+        //
+        // NotifyEntered and NotifyLeft are what AddEntity and RemoveEntity call. While no notification of
+        // this filter is in progress (the usual case) they do the same as Notify, written out for it:
+        // nothing to look for among the notifications in progress, every listener is told, and the
+        // notification is the first one. It is kept pending (see _pending) and posted to _notify[0]
+        // only when a listener makes something look for it. A notification nested in another goes to Notify.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void NotifyEntered(IFilterListener[] listeners, int entityIndex) {
+            if (_notifyDepth != 0 || _pending) {
+                Notify(listeners, entityIndex, true);
+                return;
+            }
+            if (listeners.Length == 1) {
+                // One listener: no notification is kept (see Notify).
+                try {
+                    listeners[0].OnEntityAdded(this, entityIndex);
+                } catch {
+                    _world.SettleAfterListenerThrew(entityIndex);
+                    throw;
+                }
+                return;
+            }
+
+            _pendingEntity = entityIndex;
+            _pending = true;
+            try {
+                for (int i = 0; i < listeners.Length; i++) {
+                    if (!_pending) {
+                        // A listener made the notification be posted: the rest as Notify tells it.
+                        TellPosted(listeners, i, entityIndex, true);
+                        break;
+                    }
+                    var listener = listeners[i];
+                    _pendingTold = i;
+                    listener.OnEntityAdded(this, entityIndex);
+                }
+            } catch {
+                EndOutermost();
+                _world.SettleAfterListenerThrew(entityIndex);
+                throw;
+            }
+            EndOutermost();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void NotifyLeft(IFilterListener[] listeners, int entityIndex) {
+            if (_notifyDepth != 0 || _pending) {
+                Notify(listeners, entityIndex, false);
+                return;
+            }
+            if (listeners.Length == 1) {
+                try {
+                    listeners[0].OnEntityRemoved(this, entityIndex);
+                } catch {
+                    _world.SettleAfterListenerThrew(entityIndex);
+                    throw;
+                }
+                return;
+            }
+
+            _pendingEntity = entityIndex;
+            _pending = true;
+            try {
+                for (int i = 0; i < listeners.Length; i++) {
+                    if (!_pending) {
+                        TellPosted(listeners, i, entityIndex, false);
+                        break;
+                    }
+                    var listener = listeners[i];
+                    _pendingTold = i;
+                    listener.OnEntityRemoved(this, entityIndex);
+                }
+            } catch {
+                EndOutermost();
+                _world.SettleAfterListenerThrew(entityIndex);
+                throw;
+            }
+            EndOutermost();
+        }
+
+        // Writes the pending notification to _notify, as the frame it stands for (see _pending). A
+        // pending notification is the outermost one, and a listener is being told.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void PostPending() {
+            ref var frame = ref _notify[0];
+            frame.Entity = _pendingEntity;
+            frame.Told = _pendingTold;
+            _notifyDepth = 1;
+            _pending = false;
+        }
+
+        // The listeners from `first` on of the outermost notification, after it was posted: the loop
+        // of Notify for a notification that is nested in none.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void TellPosted(IFilterListener[] listeners, int first, int entityIndex, bool entered) {
+            var page = _sparsePages[entityIndex >> PageShift];
+            int pageSlot = entityIndex & PageMask;
+            for (int i = first; i < listeners.Length; i++) {
+                if ((page[pageSlot] != -1) != entered) {
+                    break;
+                }
+                var listener = listeners[i];
+                _notify[0].Told = i;
+                if (entered) {
+                    listener.OnEntityAdded(this, entityIndex);
+                } else {
+                    listener.OnEntityRemoved(this, entityIndex);
+                }
+            }
+        }
+
+        // Ends the outermost notification, pending or posted.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void EndOutermost() {
+            if (_pending) {
+                _pending = false;
+            } else {
+                EndNotify(0);
+            }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void Notify(IFilterListener[] listeners, int entityIndex, bool entered) {
+            if (_pending) {
+                PostPending();
+            }
             int depth = _notifyDepth;
             if (listeners.Length == 1 && !NotifyOpen(entityIndex)) {
                 // One listener and no notification of the entity in progress: a nested notification
@@ -693,13 +855,22 @@ namespace KenseiECS {
             }
             ref var frame = ref frames[depth];
             frame.Entity = entityIndex;
-            frame.Listeners = told;
+            // Written only when set: the slots from _notifyDepth up hold no arrays (EndNotify), and a
+            // store into a reference field costs a GC write barrier, on IL2CPP a store of null too.
+            if (told != null) {
+                frame.Listeners = told;
+            }
             _notifyDepth = depth + 1;
+
+            // The entity's sparse page, read once: it exists (the entity has just entered or left) and
+            // a page is never replaced, so the membership test before each listener is one element read.
+            var page = _sparsePages[entityIndex >> PageShift];
+            int pageSlot = entityIndex & PageMask;
 
             try {
                 for (int i = 0; i <= last; i++) {
                     // No user code ran between the change and the first listener.
-                    if (i != 0 && Contains(entityIndex) != entered) {
+                    if (i != 0 && (page[pageSlot] != -1) != entered) {
                         break;
                     }
                     var listener = listeners[i];
@@ -752,11 +923,17 @@ namespace KenseiECS {
             return false;
         }
 
-        // Also drops the notifications above it that an exception left open.
+        // Also drops the notifications above it that an exception left open. The arrays are cleared
+        // only when set (see Notify).
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void EndNotify(int depth) {
             ref var frame = ref _notify[depth];
-            frame.Base = null;
-            frame.Listeners = null;
+            if (frame.Base != null) {
+                frame.Base = null;
+            }
+            if (frame.Listeners != null) {
+                frame.Listeners = null;
+            }
             _notifyDepth = depth;
         }
 

@@ -565,8 +565,9 @@ namespace KenseiStand.Generator {
             if (File.Exists(changelog)) {
                 var text = File.ReadAllText(changelog);
                 var sections = Regex.Split(text, @"(?m)^## ");
-                // The newest release the model transcribes; the sections above it are reported. An [Unreleased] section is
-                // modelled when this tree's documents carry the 2.2.2 and 2.5.0 sentences the rules rest on.
+                // The newest release the model transcribes; the sections above it are reported. The 2.5.0 section (and an
+                // [Unreleased] one, the 2.5.0 candidate) is modelled when this tree's documents carry the 2.2.2 and 2.5.0
+                // sentences the rules rest on.
                 var modelled = profile == "2.1" ? new[] { "[2.1.1]" } : new[] { "[2.2.2]", "[2.2.1]", "[2.2.0]" };
                 bool unreleasedModelled = profile != "2.1" && probe.FieldsBeforeBase && probe.VirtualEverywhere && probe.Layout21NeedsCall && probe.Kecs013
                     && probe.Kecs014 && probe.Kecs015 && probe.Kecs016 && probe.AliasInjected
@@ -578,7 +579,7 @@ namespace KenseiStand.Generator {
                     if (modelled.Any(section.StartsWith)) {
                         break;
                     }
-                    if (section.StartsWith("[Unreleased]") && unreleasedModelled) {
+                    if ((section.StartsWith("[Unreleased]") || section.StartsWith("[2.5.0]")) && unreleasedModelled) {
                         continue;
                     }
                     var m = Regex.Match(section, @"(?ms)^### Generator\s*$(.*?)(?=^### |\z)");

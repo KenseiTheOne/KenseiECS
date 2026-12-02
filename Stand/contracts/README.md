@@ -78,6 +78,14 @@ Python 3.9+ for `--selftest`. Nothing outside the repository is referenced.
    (`playback/...`); the OneFrame cleanup of a `Run` whose system and cleanup both throw (`run/...`). Each claim
    quotes the sentence of the documents it rests on; where only the documents of 2.5.0 write it (`since 2.5.0`:
    `Load` and listeners, the removal side of an undoing listener, `Playback`), a violation on 2.4.0 and older is a question.
+   The findings of the review of the 2.5.0 work on listener dispatch and snapshots, in the same file and areas: a filter
+   listener that undoes the `Add` or `Remove` it is told about through a call that another callback makes throw, and catches
+   the exception (`undo/filter-listener-removes-interrupted`, `undo/filter-listener-adds-back-interrupted`: world listeners hear
+   of neither change); a pool listener that saves the world during `Load` with the serializer that is loading it
+   (`load/listener-saves-world`); an entity that a world listener destroys while it is created, with a handle that a rollback
+   made inside a `CreateEntity` (after a `NextTick` there) brought back (`rollback/destroyed-while-created`: no `OnEntityCreated`); an
+   entity that was announced and has the handle of one whose `CreateEntity` threw, or still runs further out, when a rollback
+   brought it back (`rollback/announced-entity-destroyed`, catalog C-ROLLBACK-DESTROY: its `OnEntityDestroyed` is sent).
 7. **Repros.** Every defect and question gets a C# class (`repro/`, `repro/questions/`).
    `Stand.Contracts.Repro` compiles them against the same tree and define, runs them and compares
    their output with what the stand saw (`repro-check.json`).
@@ -197,7 +205,7 @@ stops at 2.3.0: its twin `nov-unsub-phase-skipped-231` is cut for the 2.3.1 `Sys
 `nov-unsub-destroyed-world-230` and `nov-unsub-dying-throws-230` for `UnsubscribeLater`. The fixes made after 2.4.0
 for RV1-RV7 are rolled back by mutants of their own (`Since: 2.5.0`): `mut-snapshot-no-free-slots`,
 `mut-load-listener-blind`, `mut-throw-no-settle`, `mut-autoreset-leaves-group`, `mut-notify-after-undo`,
-`mut-changed-since-plain-compare`, `mut-playback-fixed-resolved`, `mut-cleanup-stops-at-throw`. The same release rewrote the lines of `CopyEntity` after its checks (the component count of the source, the world notification of the copy), so `nov-copy-dead-leaks-entity` stops at 2.4.0 and `nov-copy-dead-leaks-entity-250` takes over. `NextTick` and `ExitRun` changed as well, so `nov-unsub-every-run-230` and `nov-unsub-nexttick-skips-230` stop at 2.4.0 and their `-250` twins take over. 2.5.0 also ends `World.Clear` differently (an `AutoReset` that throws no longer stops it), so `nov-unsub-clear-keeps-230` stops at 2.4.0 and `nov-unsub-clear-keeps-250` takes over. A patch
+`mut-changed-since-plain-compare`, `mut-playback-fixed-resolved`, `mut-cleanup-stops-at-throw`. The fixes made after the review of the 2.5.0 listener dispatch and snapshot buffer have five more (`Since: 2.5.0`, each caught by the probe written for it): `mut-notify-held-after-throw` (an `Add` or `Remove` that an exception leaves no longer writes down the notification it is nested in), `mut-serializer-shared-block` (a `Save` during `Load` shares the buffer), `mut-unannounced-destroy-no-post` (the destroy of an entity recorded as never announced leaves its held creation to be told), `mut-load-keeps-unannounced` (`Load` keeps the records of the creations not announced) and `mut-unannounced-outer-restored` (a creation nested in another puts back the outer record that a rollback inside it emptied). `World.Clear` of 2.5.0 has lines after the check `mut-clear-after-destroy` removes, so that one stops at 2.4.0 and `mut-clear-after-destroy-250` takes over. The same release rewrote the lines of `CopyEntity` after its checks (the component count of the source, the world notification of the copy), so `nov-copy-dead-leaks-entity` stops at 2.4.0 and `nov-copy-dead-leaks-entity-250` takes over. `NextTick` and `ExitRun` changed as well, so `nov-unsub-every-run-230` and `nov-unsub-nexttick-skips-230` stop at 2.4.0 and their `-250` twins take over. 2.5.0 also ends `World.Clear` differently (an `AutoReset` that throws no longer stops it), so `nov-unsub-clear-keeps-230` stops at 2.4.0 and `nov-unsub-clear-keeps-250` takes over. A patch
 starts with a header (`Mutant`, `Kind`, `Class`, `Configs`, `Since`, `Until`, `Version-note`, `Expect` or `Removes`, `Why`, `Not-<cfg>`),
 then a unified diff against the folder that holds `KenseiECS/` (`patch -p1` or `git apply`). `Expect:`
 conditions: `known <ID> found|documented`, `defect <id prefix> [repro-verified]`, `question <id prefix>`,

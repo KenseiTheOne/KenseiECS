@@ -1,0 +1,22 @@
+Mutant: mut-serializer-shared-block
+Kind: bug
+Since: 2.5.0
+Version-note: the buffer of WorldSerializer is new in 2.5.0; 2.4.0 and older write and read one number at a time
+Class: a rollback of a fix made after 2.4.0 (review of the snapshot buffer of 2.5.0)
+Configs: rel, dbg
+Expect: known RV2 found
+Expect: defect load:listener-saves-world repro-verified
+Why: Save and Load use the serializer's buffer without taking it out of its field: a Save that a listener runs during Load overwrites the records the Load has read and not restored yet
+
+diff --git a/KenseiECS/Core/Serialization/WorldSerializer.cs b/KenseiECS/Core/Serialization/WorldSerializer.cs
+--- a/KenseiECS/Core/Serialization/WorldSerializer.cs
++++ b/KenseiECS/Core/Serialization/WorldSerializer.cs
+@@ -106,7 +106,7 @@
+         private byte[] _block;
+ 
+         private byte[] TakeBlock() {
+-            return System.Threading.Interlocked.Exchange(ref _block, null) ?? new byte[BlockSize];
++            return _block ??= new byte[BlockSize];
+         }
+ 
+         private static readonly MethodInfo PoolMethod = typeof(World).GetMethod(nameof(World.Pool));

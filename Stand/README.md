@@ -101,7 +101,7 @@ fuzz-core, alloc, unity), so a broken build shows in seconds.
 | Quality of diagnostics | an `[Obsolete]` text that contradicts the behaviour, `StorageGrown` owners that cannot be told apart, a missing signal | contracts | G3, G4, G5 |
 | Allocations and memory | a regression against the baseline, an allocation where the docs promise 0 B, the cost of `Reserve`, the 2.3.0 reserve for the peak (`ReserveEntities` and the hot pools, filters created afterwards) and a type nothing reserved (it grows, it is not counted), "green locally, red in CI" | alloc | A1-A5, A-PROFILER, A-FILTER-DENSE |
 | The contract of SystemsRunner and EcsBootstrap | the `Init` rollback, a runner in two slots, phase names, `Shared` | runner | R1-R4, R-SHARED, R-DUPNAME |
-| The source generator | silent non-injection, a false or missing KECS diagnostic, errors and warnings in `.g.cs`, a crashing generator, a lost compiler signal across versions, the documented upgrade changing the order | generator | GN1-GN8, NF1-NF12 |
+| The source generator | silent non-injection, a false or missing KECS diagnostic, errors and warnings in `.g.cs`, a crashing generator, a lost compiler signal across versions, the documented upgrade changing the order | generator | GN1-GN8, NF1-NF13 |
 | The Unity build pipeline and runtime | `#error` and the guard in content and Development builds, a way around the guard, `EcsEntityView.Spawn` | unity | U1, U-DEVDEFINE, U-SPAWN-NESTED |
 
 Examples (full repros: the links in [CATALOG.md](CATALOG.md)):
@@ -255,7 +255,8 @@ claims in `fuzz-core/src/Mechanism.cs`, `contracts/src/Policy.cs` and `Profile.c
    - promises a module checked on the baseline and does not check here;
    - the modules' own comparisons (fuzz-core: newly failing seeds; contracts: changed matrix cells; generator:
      programs with a new defect; ...).
-7. **Stand warnings**: what a module says about its own run (unverified repros, unstable cells, stale rules).
+7. **Stand warnings**: what a module says about its own run (unverified repros, unstable cells, stale rules), and
+   `summary/lookup`: a catalog scenario the alloc report names where the summary does not look (see [Self-test](#self-test)).
 8. **Contract questions**: counts per module and build; the questions are listed in the module reports.
 
 A **signature** is a mechanism and a place, so one bug is one row however often it is hit, and a new bug does not
@@ -300,10 +301,10 @@ random search and turns a bug found once into a deterministic check:
 | module | corpus | what is in it |
 |---|---|---|
 | fuzz-core | `Stand/fuzz-core/corpus/*.json` | shrunk scenarios (seed, layout, listeners, operations) with the family and rule that must fire, or the contract question that must be met; statuses `reproduces`, `passes` (fixed), `fails-differently`, `skipped`, `question-met` |
-| contracts | `src/Matrix.cs` (`Matrix.Curated`), `src/Known.cs`, `src/DiagnosticsReview240.cs` | curated cases and the known problems (G1-G5, WL1, C-LOAD, C-ADD-REJECT, C-FILTER-DESTROYED, RV1-RV7) with how to recognise them; the probes of the 2.4.0 review findings, each with the promise it rests on (`DiagClaims` in `src/Program.cs`) |
+| contracts | `src/Matrix.cs` (`Matrix.Curated`), `src/Known.cs`, `src/DiagnosticsReview240.cs` | curated cases and the known problems (G1-G5, WL1, C-LOAD, C-ADD-REJECT, C-FILTER-DESTROYED, RV1-RV7, C-ROLLBACK-DESTROY) with how to recognise them; the probes of the 2.4.0 review findings, each with the promise it rests on (`DiagClaims` in `src/Program.cs`) |
 | alloc | `Probe/Scenarios.*.cs`, `tools/repro.py`, `watchlist()` in `tools/analyze.py` | the measured scenarios, repro templates, canaries for A1-A5, A-PROFILER, A-FILTER-DENSE |
 | runner | `src/Scenarios.cs`, `src/CustomScenarios.cs`, `src/BootstrapScenarios.cs`, `src/Rules.cs` | targeted scenarios and rules linked to R1-R4, R-SHARED, R-DUPNAME |
-| generator | `src/GenStand/Catalog.cs`, `src/GenStand/KnownIssues.cs` | the layout catalog (runs in `--quick` too) and the recognition of GN1-GN8, NF1-NF12 |
+| generator | `src/GenStand/Catalog.cs`, `src/GenStand/KnownIssues.cs` | the layout catalog (runs in `--quick` too) and the recognition of GN1-GN8, NF1-NF13 |
 | unity | `cases.json`, `rules.json`, `known.json` | cases with the expected outcome, rules with quotes of the documents, the recognition of U1 and U-SPAWN-NESTED |
 
 The layer across modules is `Stand/summary/catalog.json`: an entry per known problem with how to recognise it in
@@ -386,18 +387,29 @@ progress moved `SystemsRunner.Run` once more (the loop into `RunSystems`, the ex
 over, and so do `-250` twins of the two fuzz-core mutants of the filter and world dispatch loops, which now end at a listener that
 undoes the change (`nov-world-compadded-live-array`, `nov-filter-leave-live-array`). The same release rewrote `SystemsRunner.Destroy`,
 `CleanSkipped` and the end of `Init` (runner `destroy-forward-order`, `rollback-wraps-original-222`, `skip-cleanup-no-cascade-222`
-stop at 2.4.0, `-250` twins take over), `World.Clear` (contracts `nov-unsub-clear-keeps-230` and its `-250` twin) and other
+stop at 2.4.0, `-250` twins take over), `World.Clear` (contracts `nov-unsub-clear-keeps-230` and its `-250` twin; `mut-clear-after-destroy` stops at 2.4.0 as well, 2.5.0 added
+lines after the check it removes, and `mut-clear-after-destroy-250` takes over) and other
 lines of `World` and `ComponentPool` (contracts `-250` twins of `nov-copy-dead-leaks-entity`, `nov-unsub-every-run`,
 `nov-unsub-nexttick-skips`). 2.5.0 also changed which typed listeners an `Add` tells (the ones subscribed when it starts: a listener
 hears the changes that happen after it subscribed), so the three fuzz-core mutants of that dispatch (`nov-typed-added-live-array-222`,
 `rev-add-stale-ref-222`, `rev-typed-added-early-capture-222`) stop at 2.4.0 with `-250` twins, and `rev-typed-added-late-subscriber-250`
-rolls the new rule back. Every module copies the tree into fresh files (new modification times) and gives its builds labels that
+rolls the new rule back. The 2.5.0 work on listener dispatch and snapshots (a notification is kept out of the world's and the filter's
+bookkeeping until something looks for it; `WorldSerializer` moves raw records through a buffer) moved those lines again: the `-250`
+mutants of the dispatch loops and of `CopyEntity` (fuzz-core `nov-world-compadded-live-array-250`, `nov-filter-leave-live-array-250`,
+`nov-copy-dead-leaks-entity-250`; contracts `mut-notify-after-undo`, `mut-load-listener-blind`, `nov-copy-dead-leaks-entity-250`) were cut
+again for that code, and the filter mutant now changes the loop that goes on after the outermost notification was written down as
+well as the nested one. The review of that work found three places where an exception or a second user of the buffer left it
+wrong; contracts has a probe and a rollback mutant for each (`mut-notify-held-after-throw`, `mut-serializer-shared-block`,
+`mut-unannounced-destroy-no-post`), and one more for the record of the creations not announced after a rollback
+(C-ROLLBACK-DESTROY: `mut-load-keeps-unannounced`, `mut-unannounced-outer-restored`), and alloc measures a `Save` and a `Load` (`snapshot.save`, `snapshot.load`) with a mutant that
+allocates the buffer on every call (`nov-snapshot-buffer-per-call-250`). Every module copies the tree into fresh files (new modification times) and gives its builds labels that
 name the tree, so a self-test never runs a binary built from another tree.
 
 Current sets: fuzz-core 27 (12 for 2.2.2 to 2.4.0, 13 for 2.5.0 and for 2.2.1; and 4 rollbacks of 2.2.1 fixes it lists as out of its
-scope: they live in code it does not exercise), contracts 45 (26 for 2.3.0, 2.3.1 and 2.4.0, 13 for 2.2.2; on 2.5.0 27 in release and 33 under KENSEI_DEBUG, among them
-8 `Since: 2.5.0` that roll back the fixes made after 2.4.0 for RV1-RV7 and apply to a tree whose CHANGELOG has them), alloc 8 (6 for
-2.3.0, 4 for 2.2.2), runner 76 (33 for 2.3.0, 2.3.1, 2.4.0 and 2.2.2, 31 for 2.5.0 in release and 32 under KENSEI_DEBUG, 43 for 2.2.1), generator 36 (12 for every version up to 2.4.0, 25 for 2.5.0: 18 are `Since: 2.5.0`, among them the five that roll back the fixes of NF8 to NF12), unity 7 (6 for 2.2.2 and 2.3.0).
+scope: they live in code it does not exercise), contracts 51 (26 for 2.3.0, 2.3.1 and 2.4.0, 13 for 2.2.2; on 2.5.0 32 in release and 38 under KENSEI_DEBUG, among them
+8 `Since: 2.5.0` that roll back the fixes made after 2.4.0 for RV1-RV7 and apply to a tree whose CHANGELOG has them, and 5 that roll
+back the fixes made after the review of the 2.5.0 listener dispatch and snapshot buffer), alloc 9 (6 for
+2.3.0, 4 for 2.2.2, 7 for 2.5.0), runner 76 (33 for 2.3.0, 2.3.1, 2.4.0 and 2.2.2, 31 for 2.5.0 in release and 32 under KENSEI_DEBUG, 43 for 2.2.1), generator 38 (12 for every version up to 2.4.0, 27 for 2.5.0: 20 are `Since: 2.5.0`, among them the seven that roll back the fixes of NF8 to NF13), unity 7 (6 for 2.2.2 and 2.3.0).
 Every fix listed in the 2.2.1 CHANGELOG is rolled back by a mutant: G1, G2, G3 and G5 in contracts, A1 in alloc, U1 and
 U-DEVDEFINE in unity; alloc also rolls back the test fix behind A5, contracts breaks the new `FirstGrowthAfterReserve`
 contract, and runner the newly documented start state of a group.
@@ -405,6 +417,14 @@ contract, and runner the newly documented start state of a group.
 The result is `Stand/out/reports/selftest-<label>.md` with a row per module and build (bug mutants caught, fix and doc
 mutants accepted, n/a), the mutants skipped by contract version, and the reports of every module in
 `Stand/out/reports/<module>/selftest-<label>-<build>/`. Run it after every change to a module and before a release.
+
+The last row, `summary`, is the self-check of the summary's own lookups, whatever modules were selected: on every alloc report
+the tree has, a scenario that a catalog entry lists and the report names somewhere must be found where the summary looks
+for a scenario that ran (`ALLOC_RAN_SECTIONS` in `summary.py`: `diff`, `memory_diff`, `memory`). A scenario named only
+elsewhere fails the self-test: the entry would come out as not-run although its scenarios ran, because the summary reads
+another key than the module writes. That is how A-USED-WORDS was not-run on every tree without a memory regression: its
+`mem.*` scenarios are in `memory_diff`, and only `diff` was read. A summary of a run lists the same mismatch under
+"Stand warnings" as `summary/lookup`.
 
 ## Adding a new class of problems
 

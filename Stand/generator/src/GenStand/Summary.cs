@@ -99,6 +99,8 @@ namespace KenseiStand.Generator {
                     return "The generator throws: " + CrashCause(v.Key) + "; no system of the assembly gets its Init, only the CS8785 warning is left";
                 case "R-FIELDS-NULL" when v.Key.StartsWith("NULL|no-dispatch"):
                     return $"The generated Init of {name} is never called (SystemsRunner calls another IInitSystem.Init): fields null without a diagnostic; layout: {layout}";
+                case "R-FIELDS-NULL" when v.Key == "NULLQ|diverted|hand-override":
+                    return $"The base.Init of the hand-written override {name} goes to another Init overload: the generated Init above never runs and its fields stay null without a diagnostic, which the documents of this tree do not forbid";
                 case "R-FIELDS-NULL" when v.Question:
                     return $"Base fields stay null without a diagnostic, which the documents do not forbid: {layout}";
                 case "R-FIELDS-NULL":
@@ -149,6 +151,10 @@ namespace KenseiStand.Generator {
                         : $"The override of a base OnInit hook in {name} does not run exactly once ({key.ElementAtOrDefault(1)})";
                 case "R-KECS-TEXT":
                     return $"{key.ElementAtOrDefault(1)} on {name} does not say what it is about ({key.ElementAtOrDefault(2)}); layout: {layout}";
+                case "R-MISSING-WARNING" when v.Key.EndsWith("|call-diverted"):
+                    return $"No KECS013 on {name}, a hand-written override of a generated Init whose base.Init call another Init overload takes: the base fields stay null without a word";
+                case "R-MISSING-WARNING" when Contract.IsFieldWarning(key.ElementAtOrDefault(1)):
+                    return $"No {key.ElementAtOrDefault(1)} on {name} for a marked field that is not injected ({key.ElementAtOrDefault(2)}): the field stays null without a word";
                 case "R-MISSING-WARNING":
                     return $"No KECS013 on {name}, a hand-written override of a generated Init without base.Init ({key.ElementAtOrDefault(2)}): the base fields stay null without a word";
                 case "R-RUNTIME-EXCEPTION":

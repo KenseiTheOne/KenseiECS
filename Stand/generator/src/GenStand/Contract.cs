@@ -158,6 +158,9 @@ namespace KenseiStand.Generator {
         /// <summary> 2.5.0: in the 2.1 layout a base.Init call that another Init overload takes is KECS006 like a missing call. </summary>
         public bool DivertedCallReported => Has("layout21-call-diverted-250");
 
+        /// <summary> 2.5.0: a hand-written override of a generated Init whose base.Init calls all go to another Init overload is KECS013 as well. </summary>
+        public bool Kecs013Diverted => Has("kecs013-call-diverted-250");
+
         /// <summary> The field warnings of 2.5.0 and the claim each rests on (KECS015 on an event: <see cref="FieldWarningClaim"/>). </summary>
         public static readonly IReadOnlyDictionary<string, string> FieldWarningClaims = new Dictionary<string, string> {
             ["KECS014"] = "kecs014-static-250",
@@ -228,6 +231,12 @@ namespace KenseiStand.Generator {
 
         public static bool IsCaptureOverload(InitKind k) => k is InitKind.OverloadObject or InitKind.OverloadOptional or InitKind.GenericHelper
             or InitKind.InParam or InitKind.OverloadParams;
+
+        /// <summary>
+        /// The overloads C# binds a `base.Init(world, shared)` call to when they are declared below the first declaration
+        /// of Init(World, SharedData). The type parameter of the generic helper cannot be inferred: it never takes a call.
+        /// </summary>
+        public static bool TakesBaseCall(InitKind k) => k is InitKind.OverloadObject or InitKind.OverloadOptional or InitKind.InParam or InitKind.OverloadParams;
 
         public static bool IsNonMethodInit(InitKind k) => k is InitKind.StaticInit or InitKind.FieldNamedInit or InitKind.PropertyNamedInit;
 
@@ -910,9 +919,68 @@ namespace KenseiStand.Generator {
         /// from the derived assembly"); "either" when only a base further up has visible fields; null otherwise.
         /// </summary>
         public string Kecs013Site(ClassModel c) {
-            if (!Kecs013 || c.IsGenerated || c.Init != InitKind.PublicOverrideNoBase) {
+            if (!Kecs013 || c.IsGenerated) {
                 return null;
             }
+            // 2.5.0: the call is written, and an Init overload takes it.
+            string diverted = c.Init != InitKind.PublicOverrideNoBase && Kecs013Diverted ? DivertedCall(c) : null;
+            if (c.Init != InitKind.PublicOverrideNoBase && diverted == null) {
+                return null;
+            }
+            string site = Kecs013SiteOf(c);
+            return site == "expected" && diverted == "possible" ? "either" : site;
+        }
+
+        /// <summary> Which rule asks for KECS013 on <paramref name="c"/>: "nobase" (2.2.2) or "call-diverted" (2.5.0). </summary>
+        public string Kecs013Mechanism(ClassModel c) => c.Init == InitKind.PublicOverrideNoBase ? "nobase" : "call-diverted";
+
+        /// <summary>
+        /// Where the `base.Init(world, shared)` of the hand-written override <paramref name="c"/> goes, as C# binds it: an
+        /// override is looked up at the class that first declares the method, so an overload that takes the two arguments
+        /// (<see cref="TakesBaseCall"/>) in a class below that one wins: a hand-written class between, or a generated class
+        /// whose generated Init is itself an override. "certain" when such an overload is met before the first declaration,
+        /// "possible" when an overload sits further up and the model cannot tell where the first declaration is, null when
+        /// the call arrives (also when the class writes no call).
+        /// </summary>
+        public string DivertedCall(ClassModel c) => DivertedBy(c, out bool certain) == null ? null : certain ? "certain" : "possible";
+
+        /// <summary> The class whose Init overload takes the base.Init call of <paramref name="c"/> (see <see cref="DivertedCall"/>). </summary>
+        public ClassModel DivertedBy(ClassModel c, out bool certain) {
+            certain = false;
+            if (c.IsGenerated || !(c.Init is InitKind.PublicOverride or InitKind.SealedOverride) || !HandCallsBase(_p, c)) {
+                return null;
+            }
+            bool known = true;
+            foreach (var a in _p.Ancestors(c)) {
+                if (!_p.IsActive(a)) {
+                    continue;
+                }
+                if (a.IsGenerated) {
+                    var e = For(a);
+                    if (e.Kind == ExpKind.Works && e.ChainTarget == null) {
+                        // The generated Init is the first declaration: an overload next to it, or above it, loses to it.
+                        return null;
+                    }
+                    if (TakesBaseCall(a.Init)) {
+                        certain = known && e.Kind == ExpKind.Works;
+                        return a;
+                    }
+                    // An override (chained, or over an abstract Init): the lookup goes on. Anything else: the model does not say what Init the class gets.
+                    known &= e.Kind == ExpKind.Works;
+                    continue;
+                }
+                if (TakesBaseCall(a.Init)) {
+                    certain = known;
+                    return a;
+                }
+                if (IsExactInitMethod(a.Init) && !IsOverrideKind(a.Init)) {
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        private string Kecs013SiteOf(ClassModel c) {
             var cur = Renderer.NearestInit(_p, c).Owner;
             var seen = new HashSet<string>();
             while (cur != null && !cur.IsGenerated && IsOverrideKind(cur.Init) && seen.Add(cur.Id)) {

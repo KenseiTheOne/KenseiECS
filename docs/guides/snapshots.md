@@ -52,6 +52,7 @@ Listeners that are subscribed before `Load` therefore see a world that is still 
 
 - A listener that adds a component the snapshot also holds (one component derived from another, in a world wired like the saved one): when the stored value arrives, it overwrites the listener's value, which is reset as a `Remove` would reset it. No listener gets a second `OnAdded` for it; on a tracking pool it counts as changed.
 - A listener that destroys an entity being restored (a rule that destroys entities without health): the components of that entity that are not restored yet are skipped. They do not land on the freed slot, nor on an entity the listener created in it.
+- A listener that saves the world, or loads another world, with the same `WorldSerializer` (a checkpoint on some event): the `Load` goes on with what it read, and both worlds are the saved ones. The serializer can be shared by such nested calls; it keeps no state of one call that another one could change.
 
 ::: info Changed in 2.5.0
 Up to 2.4.0 a component a listener had already added made `Load` throw "already has component", and the components of an entity a listener destroyed went to the freed slot (the next entity created there inherited them) or to the listener's entity in it; under `KENSEI_DEBUG` `Load` threw.

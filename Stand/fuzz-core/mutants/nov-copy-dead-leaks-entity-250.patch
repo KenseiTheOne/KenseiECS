@@ -1,6 +1,6 @@
 --- a/Core/World.cs
 +++ b/Core/World.cs
-@@ -1645,6 +1645,7 @@
+@@ -1911,6 +1911,7 @@
              if (_dispatch) {
                  FinishRemovalsOfNextSlot();
              }
@@ -8,11 +8,11 @@
              if (!IsAlive(source)) {
  #if KENSEI_DEBUG
                  throw new InvalidOperationException(
-@@ -1664,7 +1665,6 @@
+@@ -1930,7 +1931,6 @@
              if (_dispatch) {
                  return CopyEntityNotifying(source);
              }
 -            var copy = CreateEntityInternal();
-             var outer = _unannounced;
-             int outerDepth = _unannouncedDepth;
-             BeginUnannounced(copy, outer);
+             if ((_listening | _autoCopyPools) != 0) {
+                 return CopyEntityObserved(source, copy);
+             }

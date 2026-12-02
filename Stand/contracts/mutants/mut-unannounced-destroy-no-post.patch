@@ -1,0 +1,22 @@
+Mutant: mut-unannounced-destroy-no-post
+Kind: bug
+Since: 2.5.0
+Version-note: rolls back a fix of the 2.5.0 work itself (the notifications the world keeps out of its bookkeeping are new in 2.5.0); 2.4.0 and older trees have no such code
+Class: a rollback of a fix made after 2.4.0 (review of the listener dispatch of 2.5.0)
+Configs: rel, dbg
+Expect: defect rollback:destroyed-while-created repro-verified
+Why: the destroy of an entity recorded as never announced returns without posting the notifications the world keeps out of its bookkeeping: when the record is one a rollback gave a second life (a NextTick outside a runner, called inside nested creations, kept the load from emptying it), the held creation of the entity is told afterwards, for a dead entity
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -3064,9 +3064,6 @@
+                 // NextTick outside a runner, called by a listener inside nested creations, put out of
+                 // its reach (ForgetUnannounced) before the load. Its creation, if held, is posted and
+                 // sees that the entity is gone.
+-                if (_unposted != 0) {
+-                    PostUnposted();
+-                }
+                 return;
+             }
+             var listeners = _eventListeners;

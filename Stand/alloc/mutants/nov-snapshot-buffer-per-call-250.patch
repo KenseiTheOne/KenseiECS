@@ -1,0 +1,23 @@
+KenseiECS test stand, module alloc: mutant for Stand/alloc/run.sh --selftest (tools/selftest.py).
+Paths are relative to the repository root: patch -p1 -d <copy of the repository> < nov-snapshot-buffer-per-call-250.patch
+
+Mutant: nov-snapshot-buffer-per-call-250
+Kind: bug
+Since: 2.5.0
+Version-note: the buffer of WorldSerializer is new in 2.5.0 (2.4.0 and older write and read one number at a time)
+Origin: the same class in a new place (an allocation per call where one buffer is kept), from the review of the 2.5.0 snapshot buffer: a Save or Load takes the buffer out of its field while it uses it, and must find it there again
+Why: WorldSerializer allocates its 16 KB buffer for every Save and every Load instead of taking the one it keeps
+Run: rel snapshot.save snapshot.load status=regression
+
+diff --git a/KenseiECS/Core/Serialization/WorldSerializer.cs b/KenseiECS/Core/Serialization/WorldSerializer.cs
+--- a/KenseiECS/Core/Serialization/WorldSerializer.cs
++++ b/KenseiECS/Core/Serialization/WorldSerializer.cs
+@@ -106,7 +106,7 @@
+         private byte[] _block;
+ 
+         private byte[] TakeBlock() {
+-            return System.Threading.Interlocked.Exchange(ref _block, null) ?? new byte[BlockSize];
++            return new byte[BlockSize];
+         }
+ 
+         private static readonly MethodInfo PoolMethod = typeof(World).GetMethod(nameof(World.Pool));

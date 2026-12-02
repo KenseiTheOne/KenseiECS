@@ -348,6 +348,19 @@ namespace Game.Ai { public partial class Move : IRunSystem { [Pool] private Comp
             var (_, caseDiagnostics, caseGenerated) = RunGenerator(caseOnly, LoadPackagedGenerator());
             Assert.That(caseDiagnostics.All.Select(d => d.Id), Has.None.EqualTo("CS8785"), "packaged DLL must not fail on hint names that differ only in case: " + string.Join("; ", caseDiagnostics.All));
             Assert.That(caseGenerated, Does.Contain("namespace Game.AI {").And.Contain("namespace Game.Ai {"));
+
+            const string divertedOverrideCall = @"
+using KenseiECS;
+public struct P : IComponent { }
+public class Root : IInitSystem { public virtual void Init(World world, SharedData shared) { } }
+public partial class Base : Root {
+    [Pool] private ComponentPool<P> _p;
+    public void Init(World world, SharedData shared, int extra = 0) { }
+}
+public class Leaf : Base { public override void Init(World world, SharedData shared) { base.Init(world, shared); } }";
+            var (_, divertedDiagnostics, _) = RunGenerator(divertedOverrideCall, LoadPackagedGenerator());
+            Assert.That(divertedDiagnostics.All.Select(d => d.Id), Does.Contain("KECS013"),
+                "packaged DLL must report a hand-written override whose base.Init call an Init overload takes (2.5.0)");
         }
 
         private static (Compilation compilation, ImmutableArrayWrapper diagnostics, string generated) RunGenerator(string source) {

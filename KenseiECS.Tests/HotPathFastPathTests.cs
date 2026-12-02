@@ -274,6 +274,125 @@ namespace KenseiECS.Tests {
             Assert.That(recorder.Events, Is.Empty);
         }
 
+        // ---- CreateEntity and CopyEntity in a world where no callback can run (no typed or filter
+        // listener, no AutoCopy, no world listener): they keep nothing for a listener. The world counts
+        // the pools and filters that have listeners; these tests pin that count through subscribing
+        // and unsubscribing, and that the path without listeners leaves nothing behind.
+
+        // Subscribes a world listener and destroys the entity while CreateEntity or CopyEntity is still
+        // making it: the world listener never hears of that entity.
+        private sealed class SubscribeAndDestroyOnAdded : IComponentListener<HpLow>, IFilterListener {
+            public World World;
+            public IWorldEventListener Listener;
+
+            public void OnAdded(int entityIndex, ref HpLow component) {
+                Act(entityIndex);
+            }
+
+            public void OnRemoved(int entityIndex, ref HpLow component) {
+            }
+
+            public void OnEntityAdded(Filter filter, int entityIndex) {
+                Act(entityIndex);
+            }
+
+            public void OnEntityRemoved(Filter filter, int entityIndex) {
+            }
+
+            private void Act(int entityIndex) {
+                if (Listener != null) {
+                    World.AddEventListener(Listener);
+                    Listener = null;
+                    World.DestroyEntity(World.GetEntity(entityIndex));
+                }
+            }
+        }
+
+        private sealed class NoOpTypedListener : IComponentListener<HpLow> {
+            public void OnAdded(int entityIndex, ref HpLow component) {
+            }
+
+            public void OnRemoved(int entityIndex, ref HpLow component) {
+            }
+        }
+
+        [Test]
+        public void CreateEntity_TypedListenerSubscribedAfterTheLastOneLeft_EntityDestroyedWhileMadeIsNotAnnounced() {
+            var world = new World();
+            var pool = world.Pool<HpLow>();
+            var first = new NoOpTypedListener();
+            pool.AddListener(first);
+            pool.RemoveListener(first);
+            // No listener of any kind now.
+            var plain = world.CreateEntity(new HpLow { V = 1 });
+            Assert.That(world.IsAlive(plain), Is.True);
+
+            var recorder = new RecordingWorldListener();
+            pool.AddListener(new SubscribeAndDestroyOnAdded { World = world, Listener = recorder });
+            var entity = world.CreateEntity(new HpLow { V = 2 });
+
+            Assert.That(world.IsAlive(entity), Is.False, "test setup: the listener destroyed the entity being made");
+            Assert.That(recorder.Events, Is.Empty, "the entity was never announced: no OnEntityCreated, no OnEntityDestroyed");
+        }
+
+        [Test]
+        public void CreateEntity_FilterListenerSubscribedAfterTheLastOneLeft_EntityDestroyedWhileMadeIsNotAnnounced() {
+            var world = new World();
+            var filter = world.Filter().Inc<HpLow>().End();
+            var first = new SubscribeAndDestroyOnAdded { World = world };
+            filter.AddListener(first);
+            filter.RemoveListener(first);
+            var plain = world.CreateEntity(new HpLow { V = 1 });
+            Assert.That(world.IsAlive(plain), Is.True);
+
+            var recorder = new RecordingWorldListener();
+            filter.AddListener(new SubscribeAndDestroyOnAdded { World = world, Listener = recorder });
+            var entity = world.CreateEntity(new HpLow { V = 2 });
+
+            Assert.That(world.IsAlive(entity), Is.False, "test setup: the listener destroyed the entity being made");
+            Assert.That(recorder.Events, Is.Empty, "the entity was never announced: no OnEntityCreated, no OnEntityDestroyed");
+        }
+
+        [Test]
+        public void CopyEntity_TypedListenerSubscribedAfterTheLastOneLeft_CopyDestroyedWhileMadeIsNotAnnounced() {
+            var world = new World();
+            var pool = world.Pool<HpLow>();
+            var source = world.CreateEntity(new HpLow { V = 7 });
+            var first = new NoOpTypedListener();
+            pool.AddListener(first);
+            pool.RemoveListener(first);
+            var plainCopy = world.CopyEntity(source);
+            Assert.That(world.Get<HpLow>(plainCopy).V, Is.EqualTo(7));
+
+            var recorder = new RecordingWorldListener();
+            pool.AddListener(new SubscribeAndDestroyOnAdded { World = world, Listener = recorder });
+            var copy = world.CopyEntity(source);
+
+            Assert.That(world.IsAlive(copy), Is.False, "test setup: the listener destroyed the copy being made");
+            Assert.That(world.IsAlive(source), Is.True);
+            Assert.That(recorder.Events, Is.Empty, "the copy was never announced: no OnEntityCreated, no OnEntityDestroyed");
+        }
+
+        [Test]
+        public void CreateAndCopy_WithoutAnyListener_LeaveNothingUnannounced() {
+            var world = new World();
+            var entity = world.CreateEntity(new HpLow { V = 3 });
+            var copy = world.CopyEntity(entity);
+            Assert.That(world.Get<HpLow>(copy).V, Is.EqualTo(3));
+
+            // A world listener subscribed afterwards hears of these entities like of any other.
+            var recorder = new RecordingWorldListener();
+            world.AddEventListener(recorder);
+            world.DestroyEntity(entity);
+            world.DestroyEntity(copy);
+            var next = world.CreateEntity(new HpLow());
+            var nextCopy = world.CopyEntity(next);
+
+            Assert.That(recorder.Events, Is.EqualTo(new[] {
+                "destroyed " + entity.Index, "destroyed " + copy.Index, "created " + next.Index, "created " + nextCopy.Index,
+            }));
+        }
+
         // ---- The free-slot list grown out of ReleaseSlot
 
         [Test]

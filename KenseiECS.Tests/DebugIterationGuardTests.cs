@@ -113,6 +113,49 @@ namespace KenseiECS.Tests {
         }
 
         [Test]
+        public void EnumeratorDisposedTwice_EndsItsIterationOnce() {
+            var world = new World();
+            var a = world.CreateEntity(new Position());
+            var b = world.CreateEntity(new Position());
+            var filter = world.Filter().Inc<Position>().End();
+
+            var enumerator = filter.GetEnumerator();
+            enumerator.MoveNext();
+            enumerator.Dispose();
+            enumerator.Dispose();
+
+            Assert.That(() => world.NextTick(), Throws.Nothing,
+                "no iteration is left to report (the count of running loops must not go below zero: \"-1 enumerators\")");
+            // The guard still counts from zero: a loop started now is checked, and ends cleanly.
+            Assert.That(() => {
+                foreach (int e in filter) {
+                    world.DestroyEntity(e == a.Index ? b : a);
+                }
+            }, Throws.InvalidOperationException.With.Message.Contains("visited twice"));
+            Assert.That(() => world.NextTick(), Throws.Nothing);
+        }
+
+        [Test]
+        public void InnerEnumeratorDisposedTwice_KeepsTheGuardOfTheOuterLoop() {
+            var world = new World();
+            var a = world.CreateEntity(new Position());
+            var b = world.CreateEntity(new Position());
+            var filter = world.Filter().Inc<Position>().End();
+
+            Assert.That(() => {
+                foreach (int e in filter) {
+                    var inner = filter.GetEnumerator();
+                    inner.MoveNext();
+                    inner.Dispose();
+                    inner.Dispose();
+                    // The outer loop is still running: removing the entity it has not reached is reported.
+                    world.DestroyEntity(e == a.Index ? b : a);
+                }
+            }, Throws.InvalidOperationException.With.Message.Contains("visited twice"));
+            Assert.That(() => world.NextTick(), Throws.Nothing, "both iterations ended");
+        }
+
+        [Test]
         public void NestedLoop_InnerRemovesUnvisitedOfOuter_Throws() {
             var world = new World();
             world.CreateEntity(new Position());

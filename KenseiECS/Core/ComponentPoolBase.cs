@@ -125,10 +125,18 @@ namespace KenseiECS {
         // Snapshot save: the components of live entities (SavedCount of them). A dying entity's (Save
         // called by a listener of its DestroyEntity) and the orphans of an interrupted DestroyEntity
         // belong to no entity of the snapshot and are left out.
+        // all: the caller knows that every component of the pool is a live entity's (WorldSerializer.Save),
+        // so none is checked.
         internal abstract int SavedCount();
-        internal abstract void WriteComponents(System.IO.BinaryWriter writer, object formatter);
+        // block: the serializer's buffer; components written as raw bytes go to the stream through it,
+        // many at a time.
+        internal abstract void WriteComponents(System.IO.BinaryWriter writer, object formatter, bool all, byte[] block);
 
-        internal abstract void ReadComponent(System.IO.BinaryReader reader, int entityIndex, object formatter, int generation);
+        // Snapshot load: `count` components of this pool, each an entity index and a value. restored:
+        // the generation the snapshot restored into each slot (0: none). releases: World.Releases when
+        // the entities had been restored. block: the serializer's buffer, see WriteComponents.
+        internal abstract void ReadComponents(System.IO.BinaryReader reader, int count, object formatter, int[] restored,
+            int releases, byte[] block);
 
         internal abstract void AgeChangeVersions(int current, bool wrap);
 

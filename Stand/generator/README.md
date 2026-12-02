@@ -22,7 +22,7 @@ SDK 8 or newer: `dotnet` from `PATH`, `$DOTNET` or `$DOTNET_ROOT/dotnet`; withou
 
 ## What a run checks
 
-1. **Programs.** The layout catalog (`src/GenStand/Catalog.cs`, about 370 layouts: every base kind ×
+1. **Programs.** The layout catalog (`src/GenStand/Catalog.cs`, about 380 layouts: every base kind ×
    assembly × the derived class listing `IInitSystem` × `OnInit` calling `base.Init`, feature probes —
    groups of two to four types, `[Shared]` of interface, abstract, generic and nested types, filter
    attributes in one list, a foreign attribute in front of the injection attribute, hand-written
@@ -106,6 +106,7 @@ except the warning KECS013." into "KECS001 to KECS012 and KECS017 to KECS019 are
 | `chain-over-any-override-250` | "the same holds over hand-written overrides of a `public virtual void Init` that a class between declares itself (...): such a class is chained over them too": a class that lists `IInitSystem` over a hand-written override of any `Init` the runner does not reach, with no injected fields above that `Init`, is chained (works; KECS012 with `base.Init` in `OnInit`; with an `Init` overload in between the documents leave it open) (`F-list-over-override-of-hidden-virtual/*`). Up to 2.4.0 the documents describe the 2.1 layout there, and the generator's KECS012 / KECS006 stays GN2 |
 | `layout21-hidden-fields-250` | "is this layout as well, not a chained one: without the `base.Init` call it is `KECS006`": the same class when a base above that `Init` has injected fields (the `Init` hides a generated one). The KECS006 was already expected from 2.2.2 (`layout21-kecs006-222`), but a missing one is only a question there; with this claim it is a defect (`R-MISSING-KECS`, `MISSINGKECS|KECS006|layout21:not-impl-...:nocall:visible-fields`), because without it the class is chained and the fields stay null (`F-list-over-override-of-hiding-init/*`, known issue NF11) |
 | `layout21-call-diverted-250` | "does not run the base `Init` and is `KECS006` like a missing call": the 2.1 layout whose `base.Init(world, shared)` an `Init` overload of a class in between takes gets KECS006 where a missing call would (the base `Init` is the one the runner reaches, or a base has injected fields) (`N-KECS006-layout21-call-diverted*`); up to 2.4.0 the oracle asks a question (`NULLQ|diverted|...`, known issue NF10). Over an abstract base `Init` the same call loses nothing and is not even a question (`F-layout21-abstract-overload-call`) |
+| `kecs013-call-diverted-250` | "when C# binds every `base.Init` call of such an override to another `Init` overload, the generated `Init` does not run either, and that is `KECS013` as well": a hand-written override of a generated `Init` whose `base.Init(world, shared)` an `Init` overload takes (an overload in a class between, declared below the first declaration of `Init(World, SharedData)`) gets KECS013 like one without the call; a missing one is `R-MISSING-WARNING` (`MISSINGWARN|KECS013|call-diverted`) (`F-hand-leaf-override-call-diverted/*`, `F-hand-mid-override-call-diverted`; the controls `F-hand-leaf-override-generic-helper`, `F-hand-leaf-override-overload-next-to-generated` and `F-hand-leaf-override-overload-above-generated` must stay silent, a KECS013 there is `R-FALSE-KECS` at `hand:calls-base`). Up to 2.4.0, whose KECS013 is "also syntactic", the null fields behind such a call are a question (`NULLQ|diverted|hand-override`) and against the 2.1 line a lost signal (`LOSTSIGNAL|drop-PublicOverride`); all three are known issue NF13 |
 | `unresolved-type-250` | "is left to the compiler: the filter is written with the name as given, and every other system keeps its `Init`": recorded only; the rule behind it is universal (the generator must not throw). The layouts `F-late-type-inc` and `F-late-type-mixed` name component types from `StandLate`, declared in a file that joins the compilation after the generator ran (`ProgramModel.LateTypes`), like the output of another generator; 2.4.0 and older throw on them (`R-CRASH`, mechanism `unresolved-type`, known issue NF12) |
 
 The warnings are expected on top of whatever the layout expects (`Expectation.Warnings`, "works (...), warning
@@ -208,6 +209,8 @@ the base), KILLED-OTHER-RULE, KILLED-NO-REPRO and SURVIVED are failures.
 | `diverted-call-silent-250` | bug | rollback of the 2.5.0 diagnostic (NF10): a `base.Init` that an `Init` overload takes counts as the call of the 2.1 layout | R-BASE-INIT-SKIPPED, R-FIELDS-NULL |
 | `hidden-fields-chained-250` | bug | rollback of the 2.5.0 fix of NF11: a listing class is chained over an override of an `Init` that hides a generated one | R-MISSING-KECS, R-FALSE-KECS |
 | `unresolved-type-throws-250` | bug | rollback of the 2.5.0 fix of NF12: an unresolved type in `[Inc(typeof(X))]` throws, and no safety net keeps the other classes | R-CRASH, R-FIELDS-NULL |
+| `override-call-diverted-silent-250` | bug | rollback of the 2.5.0 diagnostic (NF13): a `base.Init` that an `Init` overload takes counts as the call of a hand-written override | R-MISSING-WARNING |
+| `base-call-bound-before-generation-250` | bug | the `base.Init` calls are bound in the compilation the generator sees, without the generated code: a false KECS013 next to a generated first declaration, none where C# looks a hand-written override up at the generated base | R-FALSE-KECS, R-MISSING-WARNING |
 | `fix-nf2-key-escape` | fix | emulated correction of NF2: NF2 must go, nothing new may appear | — |
 | `fix-nf2-key-unicode-escape-222` | fix | 2.2.2 fixed NF2 itself: another correct form of the key literal (`\uXXXX` escapes) must give nothing new | — |
 
@@ -221,7 +224,7 @@ and `fix-nf2-key-unicode-escape-222` stop at 2.4.0 as well: 2.5.0 reads the type
 checks the kind of the `[Shared]` key constant, and `nov-gen-exc-dropped-250`, `diag-args-kecs008-field-type-250` and
 `fix-nf2-key-unicode-escape-250` make the same changes there. The other `-250` mutants are for 2.5.0 and newer
 (`Since: 2.5.0`; `no-kecs014-static-250` was re-cut when KECS015 learned field-like events): they roll back what 2.5.0
-added or fixed, the last five the fixes of NF8 to NF12.
+added or fixed, the last seven the fixes of NF8 to NF13.
 
 A patch is a unified diff against the repository root with a header before the first `diff`/`---`
 line: `Mutant:`, `Kind: bug|fix`, `Expect:` (rules a bug mutant should add), `Removes:` (known issues a

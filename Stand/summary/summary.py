@@ -1022,16 +1022,104 @@ def m_alloc_watch(st, m):
     return Result("not-run", "%s: %s" % (w.get("status"), short(ev, 200)), corpus=refs)
 
 
+def alloc_mem_id(row):
+    """The scenario id of a world-memory row of an alloc report: its "scenario", or, for a report written before the
+    rows carried one, the id alloc/tools/analyze.py gives it (mem.<layout>.<types>.<filters>)."""
+    if not isinstance(row, dict) or row.get("role") == "baseline" or row.get("available") is False:
+        # Not a row of the tree under test, or a layout this tree cannot run.
+        return None
+    if row.get("scenario"):
+        return row["scenario"]
+    if row.get("layout") is not None and num(row.get("types")) is not None and num(row.get("filters")) is not None:
+        return "mem.%s.%d.%d" % (row["layout"], row["types"], row["filters"])
+    return None
+
+
+# Where an alloc report says that a scenario ran, whatever it found: the per-operation scenarios in "diff", the
+# world-memory scenarios (mem.*) in "memory_diff" (the target against the baseline) and "memory" (the rows of the
+# target). A section added to the module is added here; lookup_mismatches (the self-test) tells when one is missing.
+ALLOC_RAN_SECTIONS = ("diff", "memory_diff", "memory")
+
+
+def alloc_ran(rep, sections=ALLOC_RAN_SECTIONS):
+    ran = set()
+    for key in sections:
+        for row in rep.get(key) or []:
+            ran.add(alloc_mem_id(row))
+    ran.discard(None)
+    return ran
+
+
 def m_alloc_scenario(st, m):
     cls = alloc_classify(st, m)
-    refs = ["alloc: scenario " + s for s in m.get("scenarios") or []]
+    wanted = list(m.get("scenarios") or [])
+    refs = ["alloc: scenario " + s for s in wanted]
     if cls:
         cls.corpus = refs
         return cls
-    ran = {x.get("scenario") for x in st.rep.get("diff") or []}
-    if ran & set(m.get("scenarios") or []):
-        return Result("absent", "the scenario allocates nothing beyond the expected", corpus=refs)
-    return Result("not-run", "the scenarios did not run", corpus=refs)
+    ran = [s for s in wanted if s in alloc_ran(st.rep)]
+    if not ran:
+        return Result("not-run", "the scenarios did not run", corpus=refs)
+    # World memory is measured against the baseline: say how close the listed scenarios stayed.
+    deltas = [num(row.get("delta")) for row in st.rep.get("memory_diff") or [] if alloc_mem_id(row) in ran and num(row.get("delta")) is not None]
+    if deltas:
+        return Result("absent", "world memory within the threshold in the %d of %d listed scenarios that ran (largest difference %+d B against %s)" % (
+            len(ran), len(wanted), max(deltas, key=abs), module_baseline(st) or "the baseline"), corpus=refs)
+    return Result("absent", "the scenario allocates nothing beyond the expected (%d of %d ran)" % (len(ran), len(wanted)), corpus=refs)
+
+
+def scenarios_named(node, out=None):
+    """Every scenario id a module report names, wherever: the values of "scenario" keys and the ids of world-memory rows."""
+    out = set() if out is None else out
+    if isinstance(node, dict):
+        sid = alloc_mem_id(node)
+        if isinstance(sid, str):
+            out.add(sid)
+        for v in node.values():
+            scenarios_named(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            scenarios_named(v, out)
+    return out
+
+
+def lookup_mismatches(catalog, rep, ran=None):
+    """The self-check of the summary's own lookups, on one alloc report: scenarios that a catalog entry lists and the
+    report names somewhere, but not where the matcher looks for a scenario that ran (alloc_ran). Such an entry would
+    come out as not-run although its scenarios ran: the module writes the result under a key the summary does not read
+    (A-USED-WORDS was not-run on every tree without a regression while "diff" was the only section read; the mem.*
+    rows are in "memory_diff")."""
+    ran = alloc_ran(rep) if ran is None else ran
+    named = scenarios_named(rep)
+    out = []
+    for e in catalog.get("entries") or []:
+        for m in e.get("match") or []:
+            if m.get("module") != "alloc" or m.get("kind") != "alloc-scenario":
+                continue
+            lost = [s for s in m.get("scenarios") or [] if s in named and s not in ran]
+            if lost:
+                out.append("%s: the report names %s, but not in the sections the summary reads for a scenario that ran (%s)" % (
+                    e["id"], ", ".join(lost[:3]) + (" (+%d)" % (len(lost) - 3) if len(lost) > 3 else ""), ", ".join(ALLOC_RAN_SECTIONS)))
+    return out
+
+
+def lookup_selfcheck(catalog, flavor):
+    """Runs lookup_mismatches on every alloc report of the tree (the last run and the base runs of the alloc self-test).
+    Returns (reports checked, mismatches)."""
+    paths = [os.path.join(report_dir("alloc", flavor, cfg), "report.json") for cfg in ("rel", "dbg")]
+    base = selftest_dir("alloc", flavor, "all")
+    if os.path.isdir(base):
+        for root, _dirs, files in os.walk(base):
+            if "report.json" in files:
+                paths.append(os.path.join(root, "report.json"))
+    checked, bad = [], []
+    for path in paths:
+        rep = load_json(path)
+        if not isinstance(rep, dict) or rep.get("module") != "alloc" or "diff" not in rep:
+            continue
+        checked.append(rel_stand(path))
+        bad += ["%s: %s" % (rel_stand(path), x) for x in lookup_mismatches(catalog, rep)]
+    return checked, bad
 
 
 def m_alloc_ci(st, m):
@@ -1482,6 +1570,9 @@ def cmd_build(a):
         "warnings": {"%s/%s" % (st.module, st.cfg): warnings_of(st) for st in usable if warnings_of(st)},
         "moduleComparisons": {"%s/%s" % (st.module, st.cfg): module_comparison(st) for st in usable if module_comparison(st)},
     }
+    lookups = [x for st in usable if st.module == "alloc" and st.cfg != "ci" for x in lookup_mismatches(catalog, st.rep)]
+    if lookups:
+        summary["warnings"]["summary/lookup"] = dedupe(lookups)
     summary["apiCoverage"] = api_coverage(src, states)
     summary["mustCatch"] = must_catch(catalog, entries, src)
     if a.baseline:
@@ -2029,6 +2120,16 @@ def cmd_selftest(a):
             rows.append(row)
             if not ok:
                 failed.append(row)
+    # The summary's own lookups, on the alloc reports this tree has (whatever modules were selected): a catalog
+    # entry must not come out as not-run because the summary reads another key than the module writes.
+    checked, lost = lookup_selfcheck(load_json(CATALOG) or {}, flavor)
+    row = {"module": "summary", "cfg": "-", "report": None, "exit": None, "seconds": None, "log": None,
+           "result": "FAILED" if lost else "ok" if checked else "not run",
+           "note": "; ".join(lost) if lost else ("lookups checked on %d alloc report(s)" % len(checked)) if checked
+                   else "no alloc report of this tree to check the lookups on"}
+    rows.append(row)
+    if lost:
+        failed.append(row)
     doc = {"format": FORMAT, "flavor": flavor, "src": rel_root(a.src) if a.src else None, "generated": now_iso(),
            "command": a.command, "runStarted": iso_of(a.run_start) if a.run_start else None,
            "modules": selected, "configs": configs, "ok": not failed, "rows": rows}

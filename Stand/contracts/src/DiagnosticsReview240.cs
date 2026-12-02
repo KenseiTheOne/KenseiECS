@@ -13,6 +13,11 @@ namespace Stand.Contracts {
     /// of an Add or Remove; a listener that undoes the change the listeners after it are still being told about;
     /// the change counter past int.MaxValue; a CommandBuffer written by a listener during its Playback; the
     /// OneFrame cleanup of a Run whose system threw.
+    /// And the findings of the review of the 2.5.0 work on listener dispatch and snapshots, in the same areas: a
+    /// listener that undoes a change through a call that another listener makes throw and that it catches; a
+    /// listener that saves the world during Load with the serializer that is loading it; an entity destroyed
+    /// while it is created, with a handle a rollback has brought back, and an announced entity with such a
+    /// handle, whose destroy is announced too.
     /// Every API used here exists since 2.1.1, so the probes run on every tree the stand builds. Each probe prints
     /// one line; its C# (Code) prints the same line, for the repro. Whether a violated promise is a defect or a
     /// question is decided by the documents of the tree (the claims in Program.DiagClaims).
@@ -26,6 +31,7 @@ namespace Stand.Contracts {
             ChangeVersion(d.Review240);
             Playback(d.Review240);
             Cleanup(d.Review240);
+            Rollback(d.Review240);
         }
 
         private static Exception Unwrap(Exception e) => e is TargetInvocationException t && t.InnerException != null ? t.InnerException : e;
@@ -147,6 +153,48 @@ namespace Stand.Contracts {
                         load = "ex:" + x.GetType().Name;
                     }
                     return "load=" + load + " | CA=" + (w.Has<CA>(e) ? w.Get<CA>(e).V : -1) + " | CB=" + (w.Has<CB>(e) ? w.Get<CB>(e).V : -1);
+                });
+
+            // A listener that only saves: the Load goes on with what it read. One on each pool, saving once, with the
+            // serializer that is loading, at the first component of the pool that comes second in the stream (the
+            // 65th restored): every entity has a component by then, and the rest of that pool is still to come.
+            Add(list, "load/listener-saves-world", "load-listeners",
+                "a pool listener that saves the world during Load, with the serializer that is loading it, changes nothing: the restored world is the saved one",
+                "load=ok | EntityCount=64 | sum=68032",
+                "var a = new World();\nfor (int i = 0; i < 64; i++) { var e = a.CreateEntity(new CA { V = i }); a.Add(e, new CB { V = 1000 + i }); }\n"
+                + "var s = new WorldSerializer();\nvar ms = new MemoryStream();\ns.Save(a, ms);\nms.Position = 0;\n"
+                + "var w = new World();\nint seen = 0;\n"
+                + "w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => { if (++seen == 65) s.Save(w, new MemoryStream()); } });\n"
+                + "w.Pool<CB>().AddListener(new HookListener<CB> { Added = i => { if (++seen == 65) s.Save(w, new MemoryStream()); } });\n"
+                + "string load;\ntry { s.Load(w, ms); load = \"ok\"; } catch (Exception x) { load = \"ex:\" + x.GetType().Name; }\n"
+                + "long sum = 0;\nfor (int i = 0; i < 64; i++) { sum += (w.Pool<CA>().Has(i) ? w.Pool<CA>().Get(i).V : -1) + (w.Pool<CB>().Has(i) ? w.Pool<CB>().Get(i).V : -1); }\n"
+                + "return \"load=\" + load + \" | EntityCount=\" + w.EntityCount + \" | sum=\" + sum;\n",
+                () => {
+                    var a = new World();
+                    for (int i = 0; i < 64; i++) {
+                        var e = a.CreateEntity(new CA { V = i });
+                        a.Add(e, new CB { V = 1000 + i });
+                    }
+                    var s = new WorldSerializer();
+                    var ms = new MemoryStream();
+                    s.Save(a, ms);
+                    ms.Position = 0;
+                    var w = new World();
+                    int seen = 0;
+                    w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => { if (++seen == 65) s.Save(w, new MemoryStream()); } });
+                    w.Pool<CB>().AddListener(new HookListener<CB> { Added = i => { if (++seen == 65) s.Save(w, new MemoryStream()); } });
+                    string load;
+                    try {
+                        s.Load(w, ms);
+                        load = "ok";
+                    } catch (Exception x) {
+                        load = "ex:" + x.GetType().Name;
+                    }
+                    long sum = 0;
+                    for (int i = 0; i < 64; i++) {
+                        sum += (w.Pool<CA>().Has(i) ? w.Pool<CA>().Get(i).V : -1) + (w.Pool<CB>().Has(i) ? w.Pool<CB>().Get(i).V : -1);
+                    }
+                    return "load=" + load + " | EntityCount=" + w.EntityCount + " | sum=" + sum;
                 });
         }
 
@@ -314,6 +362,55 @@ namespace Stand.Contracts {
                     w.Remove<CA>(e);
                     return "second=" + string.Join(",", second.Log) + " | inFilter=" + B(f.Contains(e.Index));
                 });
+
+            // The undoing call does not return: another callback of the filter listener throws inside it, and the
+            // listener that made the call catches the exception. The change is undone all the same.
+            Add(list, "undo/filter-listener-removes-interrupted", area,
+                "a filter listener removes the component in OnEntityAdded through a Remove that a throwing OnEntityRemoved interrupts, and catches the exception: the component is gone, so world listeners hear nothing of the Add",
+                "caught=InvalidOperationException | hasCA=False | world=",
+                "var w = new World();\nvar e = w.CreateEntity(new CB { V = 2 });\nstring caught = \"none\";\n"
+                + "w.Filter().Inc<CA>().End().AddListener(new HookFilterListener {\n"
+                + "    Added = i => { try { w.Pool<CA>().Remove(i); } catch (Exception x) { caught = x.GetType().Name; } },\n"
+                + "    Removed = i => throw new InvalidOperationException(\"listener\") });\n"
+                + "var world = new HookWorldListener();\nw.AddEventListener(world);\nw.Add(e, new CA { V = 1 });\n"
+                + "return \"caught=\" + caught + \" | hasCA=\" + w.Has<CA>(e) + \" | world=\" + string.Join(\",\", world.Log);\n",
+                () => {
+                    var w = new World();
+                    var e = w.CreateEntity(new CB { V = 2 });
+                    string caught = "none";
+                    w.Filter().Inc<CA>().End().AddListener(new HookFilterListener {
+                        Added = i => { try { w.Pool<CA>().Remove(i); } catch (Exception x) { caught = x.GetType().Name; } },
+                        Removed = i => throw new InvalidOperationException("listener") });
+                    var world = new HookWorldListener();
+                    w.AddEventListener(world);
+                    w.Add(e, new CA { V = 1 });
+                    return "caught=" + caught + " | hasCA=" + B(w.Has<CA>(e)) + " | world=" + string.Join(",", world.Log);
+                });
+
+            Add(list, "undo/filter-listener-adds-back-interrupted", area,
+                "a filter listener adds the component back in OnEntityRemoved through an Add that a throwing OnEntityAdded interrupts, and catches the exception: the entity has the component, so world listeners hear nothing of the removal",
+                "caught=InvalidOperationException | hasCA=True | world=",
+                "var w = new World();\nvar e = w.CreateEntity(new CB { V = 2 });\nw.Add(e, new CA { V = 1 });\nbool armed = false;\nstring caught = \"none\";\n"
+                + "w.Filter().Inc<CA>().End().AddListener(new HookFilterListener {\n"
+                + "    Removed = i => { try { w.Pool<CA>().Add(i, new CA { V = 3 }); } catch (Exception x) { caught = x.GetType().Name; } },\n"
+                + "    Added = i => { if (armed) throw new InvalidOperationException(\"listener\"); } });\n"
+                + "var world = new HookWorldListener();\nw.AddEventListener(world);\narmed = true;\nw.Remove<CA>(e);\n"
+                + "return \"caught=\" + caught + \" | hasCA=\" + w.Has<CA>(e) + \" | world=\" + string.Join(\",\", world.Log);\n",
+                () => {
+                    var w = new World();
+                    var e = w.CreateEntity(new CB { V = 2 });
+                    w.Add(e, new CA { V = 1 });
+                    bool armed = false;
+                    string caught = "none";
+                    w.Filter().Inc<CA>().End().AddListener(new HookFilterListener {
+                        Removed = i => { try { w.Pool<CA>().Add(i, new CA { V = 3 }); } catch (Exception x) { caught = x.GetType().Name; } },
+                        Added = i => { if (armed) throw new InvalidOperationException("listener"); } });
+                    var world = new HookWorldListener();
+                    w.AddEventListener(world);
+                    armed = true;
+                    w.Remove<CA>(e);
+                    return "caught=" + caught + " | hasCA=" + B(w.Has<CA>(e)) + " | world=" + string.Join(",", world.Log);
+                });
         }
 
         // =====================================================================
@@ -410,6 +507,152 @@ namespace Stand.Contracts {
                         run = x.Message;
                     }
                     return "run=" + run + " | leftOfSecondType=" + w.Pool<CB>().Count;
+                });
+        }
+
+        // =====================================================================
+        // An entity destroyed while it is created, whose handle a rollback has brought back
+        // =====================================================================
+
+        private static void Rollback(List<ContractProbe> list) {
+            // The world remembers the entity a CreateEntity is making without world listeners. Here a listener
+            // inside that CreateEntity (in a creation nested in it) calls NextTick, which drops what the world
+            // remembers (outside a runner), rolls the world back, subscribes a world listener and creates an
+            // entity that the snapshot gives the same handle; the world listener destroys it while it is
+            // created. The NextTick keeps the load from emptying the entry the nested creation puts back.
+            Add(list, "rollback/destroyed-while-created", "rollback",
+                "an entity that a world listener destroys in the OnComponentAdded of its first component gets no OnEntityCreated, also when a rollback (NextTick, Clear, Load) made by a listener inside a CreateEntity gave it the handle of that CreateEntity's entity",
+                "sameHandle=True | alive=False | created=False",
+                "var w = new World();\nvar s = new WorldSerializer();\nvar first = w.CreateEntity(new CA { V = 1 });\n"
+                + "var ms = new MemoryStream();\ns.Save(w, ms);\nw.DestroyEntity(first);\n"
+                + "var world = new HookWorldListener();\nbool armed = false;\n"
+                + "world.Added = (i, t) => { if (armed) { armed = false; w.DestroyEntity(w.GetEntity(i)); } };\n"
+                + "Entity again = default;\n"
+                + "w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => {\n"
+                + "    int v = w.Pool<CA>().Get(i).V;\n"
+                + "    if (v == 2) {\n        w.CreateEntity(new CA { V = 3 });\n        w.AddEventListener(world);\n"
+                + "        w.DestroyEntity(w.GetEntity(first.Index));\n        armed = true;\n        again = w.CreateEntity(new CA { V = 4 });\n"
+                + "    } else if (v == 3) {\n        w.NextTick();\n        w.Clear();\n        ms.Position = 0;\n        s.Load(w, ms);\n    }\n} });\n"
+                + "var outer = w.CreateEntity(new CA { V = 2 });\n"
+                + "return \"sameHandle=\" + (again == outer) + \" | alive=\" + w.IsAlive(again) + \" | created=\" + world.Log.Contains(\"created\");\n",
+                () => {
+                    var w = new World();
+                    var s = new WorldSerializer();
+                    var first = w.CreateEntity(new CA { V = 1 });
+                    var ms = new MemoryStream();
+                    s.Save(w, ms);
+                    w.DestroyEntity(first);
+                    var world = new HookWorldListener();
+                    bool armed = false;
+                    world.Added = (i, t) => {
+                        if (armed) {
+                            armed = false;
+                            w.DestroyEntity(w.GetEntity(i));
+                        }
+                    };
+                    Entity again = default;
+                    w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => {
+                        int v = w.Pool<CA>().Get(i).V;
+                        if (v == 2) {
+                            w.CreateEntity(new CA { V = 3 });
+                            w.AddEventListener(world);
+                            w.DestroyEntity(w.GetEntity(first.Index));
+                            armed = true;
+                            again = w.CreateEntity(new CA { V = 4 });
+                        } else if (v == 3) {
+                            w.NextTick();
+                            w.Clear();
+                            ms.Position = 0;
+                            s.Load(w, ms);
+                        }
+                    } });
+                    var outer = w.CreateEntity(new CA { V = 2 });
+                    return "sameHandle=" + B(again == outer) + " | alive=" + B(w.IsAlive(again)) + " | created=" + B(world.Log.Contains("created"));
+                });
+
+            // The record of an entity a CreateEntity was making and never announced must not outlive a rollback:
+            // the restored generations give the next entity in that slot the same handle, and it is announced,
+            // so its destroy is too. First the record a CreateEntity left that a typed listener made throw (no
+            // world listener then); then, inside a CreateEntity, a listener of a creation nested in it rolls the
+            // world back, and the entity that gets the outer creation's handle is destroyed before that
+            // creation ends.
+            Add(list, "rollback/announced-entity-destroyed", "rollback",
+                "an entity that world listeners were told of (OnEntityCreated) gets its OnEntityDestroyed, also when a rollback (Clear, Load) gave it the handle of an entity whose CreateEntity threw before it was announced, or of the entity of a CreateEntity still running",
+                "sameHandle=True | destroyedAfterRollback=True | destroyedInsideCreation=True",
+                "var w = new World();\nvar s = new WorldSerializer();\nvar first = w.CreateEntity(new CA { V = 1 });\n"
+                + "var ms = new MemoryStream();\ns.Save(w, ms);\nw.DestroyEntity(first);\n"
+                + "var thrower = new HookListener<CA> { Added = i => throw new InvalidOperationException(\"thrown by OnAdded\") };\n"
+                + "w.Pool<CA>().AddListener(thrower);\n"
+                + "try { w.CreateEntity(new CA { V = 2 }); } catch (InvalidOperationException) { }\n"
+                + "w.Pool<CA>().RemoveListener(thrower);\nvar failed = w.GetEntity(first.Index);\n"
+                + "w.Clear();\nms.Position = 0;\ns.Load(w, ms);\nw.DestroyEntity(w.GetEntity(first.Index));\n"
+                + "var world = new HookWorldListener();\nw.AddEventListener(world);\n"
+                + "var again = w.CreateEntity(new CA { V = 3 });\nw.DestroyEntity(again);\n"
+                + "bool destroyedAfterRollback = world.Log.Contains(\"destroyed\");\n"
+                + "var w2 = new World();\nvar s2 = new WorldSerializer();\nvar first2 = w2.CreateEntity(new CA { V = 1 });\n"
+                + "var ms2 = new MemoryStream();\ns2.Save(w2, ms2);\nw2.DestroyEntity(first2);\n"
+                + "var world2 = new HookWorldListener();\nEntity again2 = default;\n"
+                + "w2.Pool<CA>().AddListener(new HookListener<CA> { Added = i => {\n"
+                + "    int v = w2.Pool<CA>().Get(i).V;\n"
+                + "    if (v == 2) {\n        w2.CreateEntity(new CA { V = 3 });\n        w2.AddEventListener(world2);\n"
+                + "        w2.DestroyEntity(w2.GetEntity(first2.Index));\n        again2 = w2.CreateEntity(new CA { V = 4 });\n        w2.DestroyEntity(again2);\n"
+                + "    } else if (v == 3) {\n        w2.Clear();\n        ms2.Position = 0;\n        s2.Load(w2, ms2);\n    }\n} });\n"
+                + "var outer = w2.CreateEntity(new CA { V = 2 });\n"
+                + "int created = world2.Log.IndexOf(\"created\");\n"
+                + "bool destroyedInsideCreation = created >= 0 && world2.Log.LastIndexOf(\"destroyed\") > created;\n"
+                + "return \"sameHandle=\" + (again == failed && again2 == outer) + \" | destroyedAfterRollback=\" + destroyedAfterRollback + \" | destroyedInsideCreation=\" + destroyedInsideCreation;\n",
+                () => {
+                    var w = new World();
+                    var s = new WorldSerializer();
+                    var first = w.CreateEntity(new CA { V = 1 });
+                    var ms = new MemoryStream();
+                    s.Save(w, ms);
+                    w.DestroyEntity(first);
+                    var thrower = new HookListener<CA> { Added = i => throw new InvalidOperationException("thrown by OnAdded") };
+                    w.Pool<CA>().AddListener(thrower);
+                    try {
+                        w.CreateEntity(new CA { V = 2 });
+                    } catch (InvalidOperationException) {
+                    }
+                    w.Pool<CA>().RemoveListener(thrower);
+                    var failed = w.GetEntity(first.Index);
+                    w.Clear();
+                    ms.Position = 0;
+                    s.Load(w, ms);
+                    w.DestroyEntity(w.GetEntity(first.Index));
+                    var world = new HookWorldListener();
+                    w.AddEventListener(world);
+                    var again = w.CreateEntity(new CA { V = 3 });
+                    w.DestroyEntity(again);
+                    bool destroyedAfterRollback = world.Log.Contains("destroyed");
+
+                    var w2 = new World();
+                    var s2 = new WorldSerializer();
+                    var first2 = w2.CreateEntity(new CA { V = 1 });
+                    var ms2 = new MemoryStream();
+                    s2.Save(w2, ms2);
+                    w2.DestroyEntity(first2);
+                    var world2 = new HookWorldListener();
+                    Entity again2 = default;
+                    w2.Pool<CA>().AddListener(new HookListener<CA> { Added = i => {
+                        int v = w2.Pool<CA>().Get(i).V;
+                        if (v == 2) {
+                            w2.CreateEntity(new CA { V = 3 });
+                            w2.AddEventListener(world2);
+                            w2.DestroyEntity(w2.GetEntity(first2.Index));
+                            again2 = w2.CreateEntity(new CA { V = 4 });
+                            w2.DestroyEntity(again2);
+                        } else if (v == 3) {
+                            w2.Clear();
+                            ms2.Position = 0;
+                            s2.Load(w2, ms2);
+                        }
+                    } });
+                    var outer = w2.CreateEntity(new CA { V = 2 });
+                    int created = world2.Log.IndexOf("created");
+                    bool destroyedInsideCreation = created >= 0 && world2.Log.LastIndexOf("destroyed") > created;
+                    return "sameHandle=" + B(again == failed && again2 == outer) + " | destroyedAfterRollback=" + B(destroyedAfterRollback)
+                        + " | destroyedInsideCreation=" + B(destroyedInsideCreation);
                 });
         }
     }

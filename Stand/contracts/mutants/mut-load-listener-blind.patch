@@ -12,10 +12,10 @@ Why: Load adds every stored component without looking at what a listener did to 
 diff --git a/KenseiECS/Core/ComponentPool.cs b/KenseiECS/Core/ComponentPool.cs
 --- a/KenseiECS/Core/ComponentPool.cs
 +++ b/KenseiECS/Core/ComponentPool.cs
-@@ -973,7 +973,7 @@
-                 }
-             }
- 
+@@ -1206,7 +1206,7 @@
+         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         private void Restore(int entityIndex, T value, int[] restored, int releases) {
+             int generation = (uint)entityIndex < (uint)restored.Length ? restored[entityIndex] : 0;
 -            if (generation != 0) {
 +            if (generation < 0) {
                  // Pool and filter listeners run during Load. One of a component restored before may

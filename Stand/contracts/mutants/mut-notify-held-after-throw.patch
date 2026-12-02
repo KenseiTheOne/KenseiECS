@@ -1,0 +1,34 @@
+Mutant: mut-notify-held-after-throw
+Kind: bug
+Since: 2.5.0
+Version-note: rolls back a fix of the 2.5.0 work itself (the notifications the world keeps out of its bookkeeping are new in 2.5.0); 2.4.0 and older trees have no such code
+Class: a rollback of a fix made after 2.4.0 (review of the listener dispatch of 2.5.0)
+Configs: rel, dbg
+Expect: known RV4 found
+Expect: defect undo:filter-listener-removes-interrupted repro-verified
+Expect: defect undo:filter-listener-adds-back-interrupted repro-verified
+Why: an Add or Remove that an exception leaves during its filter update no longer posts the notification it is nested in: when a listener catches that exception, the outer change, undone by then, is told to the world listeners
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -2644,9 +2644,6 @@
+                 // notification of the same entity and type that this one is nested in (the change this
+                 // one undoes). A listener that catches the exception lets that one go on: posted here,
+                 // it looks at the world before it tells anyone (see _unposted).
+-                if (_unposted != 0) {
+-                    PostUnposted();
+-                }
+                 throw;
+             }
+             EndNotify(depth);
+@@ -2904,9 +2901,6 @@
+             } catch {
+                 EndNotify(depth);
+                 // As in OnComponentAddedNotifying: the held notification this one is nested in.
+-                if (_unposted != 0) {
+-                    PostUnposted();
+-                }
+                 if (telling) {
+                     // A listener of the removal threw: the removal is finished before the exception
+                     // goes on (see TellWorld). (A filter listener that threw has settled it already.)

@@ -74,6 +74,9 @@ namespace KenseiECS {
         // bounds the entity's bits and DestroyEntity reads every word instead of stopping at the
         // count. Clear, which empties the pools, resets it.
         private bool _orphans;
+
+        // Snapshot save: a slot may hold components that are no entity's (see _orphans).
+        internal bool HasOrphans => _orphans;
         private int[] _freeIndices;        // free slot stack
         private int _freeCount;
         internal int _nextIndex;           // next unused index
@@ -105,6 +108,26 @@ namespace KenseiECS {
 
         private TypeFilters[] _filtersByType;
 
+        // Pools with typed listeners plus filters with listeners (each counted once, however many it
+        // has). While it is 0 and no world listener is dispatched to, an Add runs no callback at all:
+        // CreateEntity then has no listener to keep the new entity's state for (see _unannounced).
+        private int _listening;
+
+        // ComponentPool.AddListener/RemoveListener: the pool got its first typed listener (+1) or lost
+        // its last one (-1).
+        internal void OnPoolListening(int delta) {
+            _listening += delta;
+        }
+
+        // Pools of types with AutoCopy, the one user code a copy runs besides the listeners: while it
+        // and _listening are 0 and no world listener is dispatched to, CopyEntity runs no user code.
+        private int _autoCopyPools;
+
+        // ComponentPool constructor, for a type that implements IAutoCopy.
+        internal void OnAutoCopyPool() {
+            _autoCopyPools++;
+        }
+
         // --- World event listeners ---
         // Copy-on-write: dispatch iterates the array it captured, so a listener
         // that subscribes or unsubscribes mid-dispatch never shifts the loop.
@@ -118,7 +141,7 @@ namespace KenseiECS {
         // structural hot path tests one bool.
         private bool _dispatch;
 
-        // World listener notifications in progress, innermost last (BeginNotify, NotifyWorld).
+        // World listener notifications in progress, innermost last (BeginNotify, TellWorld).
         // Allocated with the first world listener; indexed again after every callback, since a nested
         // notification may grow it.
         private struct NotifyFrame {
@@ -131,13 +154,13 @@ namespace KenseiECS {
             public int Kind;
             // Position in the listeners being told of the one being told; -1 before the first.
             public int Told;
-            // Position of the last listener to be told; -2 while NotifyWorld has not chosen them.
+            // Position of the last listener to be told; -2 while NotifiedListeners has not chosen them.
             public int Last;
             // The listener array when the change happened (the notification began), once a listener
             // subscribed or unsubscribed since (AddEventListener and RemoveEventListener set it); null
             // while _eventListeners is still that array.
             public IWorldEventListener[] Base;
-            // The listeners being told when they are not simply Base (NotifyWorld: some of the base
+            // The listeners being told when they are not simply Base (NotifiedListeners: some of the base
             // unsubscribed, or the notification is nested in one whose listeners changed); null
             // while they are.
             public IWorldEventListener[] Listeners;
@@ -145,6 +168,50 @@ namespace KenseiECS {
 
         private NotifyFrame[] _notify;
         private int _notifyDepth;
+
+        // The notification begun last is not written to _notify at once: while nothing looks for it, it is
+        // kept in fields (unposted). Two notifications can be: the pending one, whose listeners are
+        // told from the _pending fields (TellPending), and below it a held one, none of whose
+        // listeners was told yet (the creation of an entity while its components are added; an Add or
+        // Remove inside which another notification began while its filters were updated).
+        // They stand for the frames _notify would hold above the ones it has: the held one (Told -1,
+        // Last not chosen, -2), then the pending one (its slot, generation, key and kind, the position
+        // of the listener being told, -1 before the first; Last is the last listener of
+        // _eventListeners once the first listener was told, -2 before), both without Base and
+        // Listeners. PostUnposted writes exactly those frames.
+        // The rule that keeps this unobservable: whatever reads the notifications in progress, changes
+        // the listeners or the dispatch, begins a notification inside one whose listeners are being
+        // told, or changes what an unposted notification is about without beginning a notification of
+        // the same slot and key (which finds it: NotifyOpen, TakePending), posts first. So while a
+        // notification is still unposted, nothing of that kind happened since it began: its change
+        // still holds, the world listeners are the ones subscribed when it began, and no notification
+        // of its slot and key is nested in it. Its listeners are then told without a look at the
+        // world between them.
+        // The places that post: BeginNotify and BeginHeld (a notification begun inside one whose
+        // listeners are being told, or when two are unposted already), NotifyOpen and TakePending
+        // through their callers (a change of the same slot and key), KeepNotifiedArray and
+        // SuppressEvents (listeners, dispatch), FinishRemovalsOfNextSlot (the slot is handed to a new
+        // entity), Clear, ReleaseSlot after an interrupted destroy, which takes components off an
+        // entity without a notification, the handlers of an Add or Remove that an exception left
+        // (before TakePending, if its filter update threw: the notification it is nested in is still
+        // held), and NotifyEntityDestroyed for an entity that is not announced, which begins no
+        // notification of its own. (Normally none is unposted about such an entity being alive: its
+        // creation began none, and its components go through Remove. The record can name a later
+        // entity, though: see there.)
+        private const int UnpostedPending = 1;
+        private const int UnpostedHeld = 2;
+
+        // UnpostedPending, UnpostedHeld, both or 0.
+        private int _unposted;
+        private int _pendingSlot;
+        private int _pendingGeneration;
+        private int _pendingKey;
+        private int _pendingKind;
+        private int _pendingTold;
+        private int _heldSlot;
+        private int _heldGeneration;
+        private int _heldKey;
+        private int _heldKind;
 
         // The entity CreateEntity or CopyEntity is making without a world listener (none when it began):
         // its OnEntityCreated has not been sent. The innermost one; Generation 0 (no entity has it): none.
@@ -154,6 +221,10 @@ namespace KenseiECS {
         // an exception out of a CreateEntity or CopyEntity leaves its entity here, and that entity is
         // never announced, so it is right that no OnEntityDestroyed is sent for it either. Such entries
         // are dropped where no creation runs: NextTick and the end of the outermost SystemsRunner.Run.
+        // The restore of a snapshot empties them (DropUnannounced): it brings generations back, so
+        // that afterwards a new entity can get the handle of one recorded here.
+        // Kept only in a world with typed or filter listeners (CreateEntityObserved, CopyEntityObserved):
+        // without them no callback runs while an entity is made, and CreateEntity records nothing.
         private Entity _unannounced;
         private Entity[] _unannouncedOuter;
         private int _unannouncedDepth;
@@ -168,7 +239,9 @@ namespace KenseiECS {
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void EndUnannounced(Entity outer, int outerDepth) {
-            _unannounced = outer;
+            // The entry of the creation this one is nested in comes back from where BeginUnannounced
+            // pushed it: empty if a snapshot was loaded since (DropUnannounced).
+            _unannounced = outer.Generation != 0 && _unannouncedOuter[outerDepth].Generation == 0 ? default : outer;
             _unannouncedDepth = outerDepth;
         }
 
@@ -176,6 +249,24 @@ namespace KenseiECS {
         private void ForgetUnannounced() {
             _unannounced = default;
             _unannouncedDepth = 0;
+        }
+
+        // The restore of a snapshot (WorldSerializer.Load, into a world without entities): every entity
+        // recorded here is gone, the ones an exception left behind and the ones of creations that still
+        // run (a listener may clear and load the world in the middle of a CreateEntity). The snapshot
+        // brings generations back, and with them the handle of such an entity, for an entity that world
+        // listeners are told about. (Clear alone does not: it raises every generation.) The entries are
+        // emptied and the depth is kept: a creation that still runs restores the depth it began at when
+        // it ends, and the entries below that depth are read again, so the creations that follow must
+        // not be given them (ForgetUnannounced would). A creation that still runs puts back, when it
+        // ends, the entry it found when it began (the entity of the creation it is nested in), and
+        // EndUnannounced reads that entry where it was pushed: emptied here, it stays empty, so the
+        // handle the snapshot may give that entity's slot again names no creation in progress.
+        internal void DropUnannounced() {
+            _unannounced = default;
+            if (_unannouncedDepth != 0) {
+                Array.Clear(_unannouncedOuter, 0, _unannouncedDepth);
+            }
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -222,6 +313,9 @@ namespace KenseiECS {
         // Incremented whenever a slot is released (DestroyEntity) and by Clear: CopyEntity checks
         // the handles of the copy and the source only after it changed.
         private int _releases;
+
+        // Snapshot load: unchanged while no entity was destroyed and the world was not cleared.
+        internal int Releases => _releases;
 
         // --- Tick counter ---
         private int _tick;
@@ -543,6 +637,9 @@ namespace KenseiECS {
         // The listener array is about to be replaced: the notifications in progress keep the array
         // they began with (NotifyFrame.Base).
         private void KeepNotifiedArray(IWorldEventListener[] current) {
+            if (_unposted != 0) {
+                PostUnposted();
+            }
             for (int f = 0; f < _notifyDepth; f++) {
                 if (_notify[f].Base == null) {
                     _notify[f].Base = current;
@@ -551,6 +648,10 @@ namespace KenseiECS {
         }
 
         internal void SuppressEvents(bool suppress) {
+            // The dispatch changes: an unposted notification no longer knows that every change is told.
+            if (_unposted != 0) {
+                PostUnposted();
+            }
             _suppressEvents = suppress;
             RefreshDispatch();
         }
@@ -693,6 +794,10 @@ namespace KenseiECS {
         public void Clear() {
             if (IsDestroyed) {
                 throw new ObjectDisposedException(nameof(World), "World.Clear after World.Destroy: a destroyed world has nothing to clear");
+            }
+            // Clear tells no listener: the change of an unposted notification no longer holds.
+            if (_unposted != 0) {
+                PostUnposted();
             }
             // Increment generations for ALL used slots to invalidate stale handles.
             // Both alive and dead slots need incrementing — a dead slot's stale reference
@@ -1336,6 +1441,9 @@ namespace KenseiECS {
 
         // Allocate a live slot with no components. Callers must add at least one
         // component before dispatching OnEntityCreated.
+        // Inlined into its callers: left to the JIT it is a call in CreateEntity, unless something
+        // else about the caller (a handler, for one) happens to change its mind.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private Entity CreateEntityInternal() {
 #if KENSEI_DEBUG
             if (_alive == null) {
@@ -1397,6 +1505,23 @@ namespace KenseiECS {
                 return CreateEntityNotifying(component);
             }
             var entity = CreateEntityInternal();
+            if (_listening != 0) {
+                return CreateEntityObserved(entity, component);
+            }
+            // No typed listener and no filter listener in this world, and nothing is dispatched to
+            // world listeners: the Add runs no callback, so nothing can destroy the entity or
+            // subscribe a listener before it returns, and there is no one to send OnEntityCreated to.
+            // No handler here (it costs 4% of this call on Mono): if the Add throws, which without
+            // callbacks only storage that cannot grow makes it do, the entity is not kept as
+            // unannounced the way CreateEntityObserved leaves it.
+            Add(entity, component);
+            return entity;
+        }
+
+        // CreateEntity without world listeners, in a world with typed or filter listeners: one of
+        // them may run during the Add.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private Entity CreateEntityObserved<T>(Entity entity, T component) where T : struct, IComponent {
             // The entity is not announced yet (see _unannounced), until OnEntityCreated.
             var outer = _unannounced;
             int outerDepth = _unannouncedDepth;
@@ -1416,12 +1541,29 @@ namespace KenseiECS {
         // as it would be without listeners: a listener never changes which slot or handle an entity
         // gets. Only the paths that dispatch pay for the check: without world listeners no
         // notification is open.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private Entity CreateEntityNotified() {
             FinishRemovalsOfNextSlot();
             return CreateEntityInternal();
         }
 
+        // The test for a notification in progress is inlined into the callers: without one (the usual
+        // case) there is nothing to finish and no call.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void FinishRemovalsOfNextSlot() {
+            if ((_notifyDepth | _unposted) != 0) {
+                FinishOpenRemovalsOfNextSlot();
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void FinishOpenRemovalsOfNextSlot() {
+            // An unposted removal may be one of the slot handed out next: it is looked for in _notify.
+            int unposted = _unposted;
+            if (((unposted & UnpostedPending) != 0 && _pendingKind == NotifyRemoved)
+                || ((unposted & UnpostedHeld) != 0 && _heldKind == NotifyRemoved)) {
+                PostUnposted();
+            }
             int free;
             while (_notifyDepth != 0 && (free = _freeCount) > 0 && RemovalOpen(_freeIndices[free - 1])) {
                 FinishRemovalsOfSlot(_freeIndices[free - 1]);
@@ -1429,28 +1571,43 @@ namespace KenseiECS {
         }
 
         // CreateEntity with world listeners: the creation is a notification of its own from the start
-        // (BeginNotify), so a DestroyEntity of the new entity by a listener of its component, before
-        // OnEntityCreated, tells no world listener of it (see NotifyWorld).
+        // (BeginHeld), so a DestroyEntity of the new entity by a listener of its component, before
+        // OnEntityCreated, tells no world listener of it (see TellWorld).
         [MethodImpl(MethodImplOptions.NoInlining)]
         private Entity CreateEntityNotifying<T>(T component) where T : struct, IComponent {
             var entity = CreateEntityNotified();
-            int depth = BeginNotify(entity.Index, LifecycleKey, NotifyCreated);
+            int depth = BeginHeld(entity.Index, entity.Generation, LifecycleKey, NotifyCreated);
             try {
                 Add(entity, component);
                 FinishCreated(entity, depth);
-            } finally {
+            } catch {
                 EndNotify(depth);
+                throw;
             }
+            EndNotify(depth);
             return entity;
         }
 
         // OnEntityCreated of an entity whose creation is notification `depth` (-1: none was begun,
-        // there were no world listeners then).
+        // there were no world listeners then). While the creation is still unposted nothing has
+        // destroyed the entity or changed the dispatch (see _unposted), so neither is read.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void FinishCreated(Entity entity, int depth) {
             if (depth < 0) {
                 DispatchEntityCreated(entity);
-            } else if (_dispatch && IsAlive(entity)) {
-                NotifyWorld(depth, NotifyCreated, false);
+            } else if (_unposted == UnpostedHeld && _notifyDepth == 0) {
+                // The usual case, written out: the creation is still held and no other notification
+                // is in progress, so it is nested in none. It becomes the pending one (as TakePending
+                // makes it) and every listener is told.
+                _pendingSlot = entity.Index;
+                _pendingGeneration = entity.Generation;
+                _pendingKey = LifecycleKey;
+                _pendingKind = NotifyCreated;
+                _pendingTold = -1;
+                _unposted = UnpostedPending;
+                TellPending(depth, entity.Index, entity.Generation, LifecycleKey, NotifyCreated);
+            } else if (_unposted != 0 || (_dispatch && IsAlive(entity))) {
+                NotifyLifecycle(depth, entity.Index, entity.Generation, NotifyCreated, false);
             }
         }
 
@@ -1490,25 +1647,52 @@ namespace KenseiECS {
             _dying[_dyingCount++] = idx;
             EcsProfiler.OnEntityDestroyed(this, _tick, idx, _generations[idx]);
 #endif
-            bool drained = false;
+            // The entity is destroyed whatever throws: when a world listener of the destroy throws, its
+            // components are still removed, and when a removal throws (a listener, AutoReset), the slot
+            // is still released. Written with handlers that rethrow, not as finally blocks: the JIT
+            // calls a finally as a function on the way out without an exception, twice per destroy here.
             try {
                 DispatchEntityDestroyed(idx);
-            } finally {
-                try {
-                    if (_clears == clears) {
-                        DrainComponents(idx, clears);
-                    }
-                    drained = true;
-                } finally {
-                    if (_clears == clears) {
-                        ReleaseSlot(idx, drained);
-                    }
-#if KENSEI_DEBUG
-                    // Nested destroys finish first, so this one is on top.
-                    _dyingCount--;
-#endif
-                }
+            } catch {
+                // An exception of the removals replaces the listener's, as it does leaving a finally.
+                DrainAndRelease(idx, clears);
+                throw;
             }
+            try {
+                if (_clears == clears) {
+                    DrainComponents(idx, clears);
+                }
+            } catch {
+                EndDestroy(idx, clears, false);
+                throw;
+            }
+            EndDestroy(idx, clears, true);
+        }
+
+        // The removals and the release of DestroyEntityInternal, for its handler.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void DrainAndRelease(int idx, int clears) {
+            try {
+                if (_clears == clears) {
+                    DrainComponents(idx, clears);
+                }
+            } catch {
+                EndDestroy(idx, clears, false);
+                throw;
+            }
+            EndDestroy(idx, clears, true);
+        }
+
+        // drained: the removals completed (or a Clear made them moot); see ReleaseSlot.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void EndDestroy(int idx, int clears, bool drained) {
+            if (_clears == clears) {
+                ReleaseSlot(idx, drained);
+            }
+#if KENSEI_DEBUG
+            // Nested destroys finish first, so this one is on top.
+            _dyingCount--;
+#endif
         }
 
         // Listeners may re-add components mid-removal. OnComponentAdded bumps the
@@ -1620,6 +1804,11 @@ namespace KenseiECS {
                 if (orphaned) {
                     _orphans = true;
                     LeaveFiltersAndGroups(idx);
+                    // The bits went without a notification: an unposted one of this slot can no longer
+                    // take its change for granted.
+                    if (_unposted != 0) {
+                        PostUnposted();
+                    }
                 }
             }
             var usedWords = _usedWords;
@@ -1742,10 +1931,38 @@ namespace KenseiECS {
                 return CopyEntityNotifying(source);
             }
             var copy = CreateEntityInternal();
+            if ((_listening | _autoCopyPools) != 0) {
+                return CopyEntityObserved(source, copy);
+            }
+            // No typed or filter listener and no AutoCopy in this world, and nothing is dispatched to
+            // world listeners: the copy runs no user code, so nothing can destroy an entity or
+            // subscribe a listener before it is done, and there is no one to send OnEntityCreated to
+            // (see CreateEntity). The loop over the components stays in this method, as it was
+            // before the copy had a handler. If a component cannot be stored (storage that cannot
+            // grow), the copy is left as CopyEntityObserved leaves it: not announced, destroyed.
+            try {
+                CopyEachComponent(source, copy);
+            } catch {
+                BeginUnannounced(copy, _unannounced);
+                DestroyFailedCopy(copy);
+                throw;
+            }
+            return copy;
+        }
+
+        // CopyEntity without world listeners, in a world with typed or filter listeners or AutoCopy:
+        // one of them may run while the components are copied.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private Entity CopyEntityObserved(Entity source, Entity copy) {
             var outer = _unannounced;
             int outerDepth = _unannouncedDepth;
             BeginUnannounced(copy, outer);
-            CopyComponents(source, copy);
+            try {
+                CopyEachComponent(source, copy);
+            } catch {
+                DestroyFailedCopy(copy);
+                throw;
+            }
             EndUnannounced(outer, outerDepth);
             // A listener of a copied component may have subscribed the first world listener.
             DispatchEntityCreated(copy);
@@ -1756,29 +1973,30 @@ namespace KenseiECS {
         [MethodImpl(MethodImplOptions.NoInlining)]
         private Entity CopyEntityNotifying(Entity source) {
             var copy = CreateEntityInternal();
-            int depth = BeginNotify(copy.Index, LifecycleKey, NotifyCreated);
+            int depth = BeginHeld(copy.Index, copy.Generation, LifecycleKey, NotifyCreated);
             try {
-                CopyComponents(source, copy);
+                // When AutoCopy or a listener throws, the copy is destroyed before the exception
+                // leaves, inside its own creation: it is never announced to world listeners.
+                try {
+                    CopyEachComponent(source, copy);
+                } catch {
+                    DestroyFailedCopy(copy);
+                    throw;
+                }
                 FinishCreated(copy, depth);
-            } finally {
+            } catch {
                 EndNotify(depth);
+                throw;
             }
+            EndNotify(depth);
             return copy;
         }
 
-        // The components of CopyEntity. When AutoCopy or a listener throws, the copy is destroyed before
-        // the exception leaves: the caller never gets its handle, so a copy left with some components,
-        // or none, would be an entity nothing can reach (with none, one that no filter sees and nothing
-        // destroys). Destroyed inside its own creation, it is never announced to world listeners.
-        private void CopyComponents(Entity source, Entity copy) {
-            try {
-                CopyEachComponent(source, copy);
-            } catch {
-                DestroyFailedCopy(copy);
-                throw;
-            }
-        }
-
+        // The copy of a CopyEntity whose AutoCopy or listener threw, destroyed before the exception
+        // leaves (the handlers around CopyEachComponent): the caller never gets its handle, so a copy
+        // left with some components, or none, would be an entity nothing can reach (with none, one
+        // that no filter sees and nothing destroys). Destroyed inside its own creation, it is never
+        // announced to world listeners.
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void DestroyFailedCopy(Entity copy) {
             if (!IsAlive(copy)) {
@@ -1792,6 +2010,7 @@ namespace KenseiECS {
         }
 
         // The components of CopyEntity, until a listener destroys the copy or the source.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void CopyEachComponent(Entity source, Entity copy) {
             int srcIdx = source.Index;
             int dstIdx = copy.Index;
@@ -2257,6 +2476,7 @@ namespace KenseiECS {
         // Filter.AddListener/RemoveListener: the filter got its first listener (+1) or lost its last
         // one (-1). Every type it constrains counts it, so adding one of them takes the notifying path.
         internal void OnFilterListening(Filter filter, int delta) {
+            _listening += delta;
             if (_filtersByType == null) {
                 // Destroyed world: no structural change happens any more.
                 return;
@@ -2386,7 +2606,7 @@ namespace KenseiECS {
                     return AddedLost;
                 }
                 // A world listener that a filter listener subscribed meanwhile is not told of this
-                // Add: it happened before the listener subscribed (see NotifyWorld).
+                // Add: it happened before the listener subscribed (see TellWorld).
                 return ran ? AddedKept : AddedQuietly;
             }
 
@@ -2396,7 +2616,7 @@ namespace KenseiECS {
                 // One world listener, no filter listener of the type and no notification of the
                 // entity's component in progress: nothing runs before the listener, and a change
                 // nested in its call has nothing to be limited to (it has heard of this one), so no
-                // notification is kept (see NotifyWorld).
+                // notification is kept (see TellWorld).
                 if (typeFilters != null) {
                     UpdateFiltersOnAddQuietly(typeFilters, entityIndex);
                 }
@@ -2404,17 +2624,35 @@ namespace KenseiECS {
                 return StillHas(entityIndex, typeIndex, generation) ? AddedKept : AddedLost;
             }
 
-            int depth = BeginNotify(entityIndex, typeIndex, NotifyAdded);
+            int depth = BeginNotify(entityIndex, generation, typeIndex, NotifyAdded);
+            // Still unposted after the last listener: nothing removed the component (see _unposted).
+            bool kept;
             try {
                 bool ran = typeFilters != null && UpdateFiltersOnAdd(typeFilters, entityIndex, typeIndex, generation);
-                // A filter listener may have unsubscribed every world listener.
-                if (_dispatch) {
-                    NotifyWorld(depth, NotifyAdded, !ran);
+                if (TakePending(entityIndex, generation, typeIndex, NotifyAdded)) {
+                    // Nothing reached for the notification while the filters were updated, and it is
+                    // not nested in one of the same entity and type: every listener is told.
+                    TellPending(depth, entityIndex, generation, typeIndex, NotifyAdded);
+                } else if (_dispatch) {
+                    // (A filter listener may have unsubscribed every world listener.)
+                    bool settled = !ran;
+                    var told = NotifiedListeners(depth, entityIndex, generation, typeIndex, NotifyAdded, ref settled, out int first, out int last);
+                    TellWorld(told, first, last, depth, entityIndex, generation, typeIndex, NotifyAdded, settled);
                 }
-            } finally {
+                kept = _unposted != 0;
+            } catch {
                 EndNotify(depth);
+                // An exception out of the filter update leaves before TakePending, which posts a held
+                // notification of the same entity and type that this one is nested in (the change this
+                // one undoes). A listener that catches the exception lets that one go on: posted here,
+                // it looks at the world before it tells anyone (see _unposted).
+                if (_unposted != 0) {
+                    PostUnposted();
+                }
+                throw;
             }
-            return StillHas(entityIndex, typeIndex, generation) ? AddedKept : AddedLost;
+            EndNotify(depth);
+            return kept || StillHas(entityIndex, typeIndex, generation) ? AddedKept : AddedLost;
         }
 
         // A filter or world listener threw in the middle of an Add or Remove on the slot's entity (called
@@ -2579,7 +2817,7 @@ namespace KenseiECS {
             }
 
             // A world listener that a filter listener subscribes meanwhile is not told of this removal:
-            // it happened before the listener subscribed (see NotifyWorld).
+            // it happened before the listener subscribed (see TellWorld).
             if (alive) {
                 UpdateFiltersOnRemove(typeFilters, entityIndex, typeIndex);
             } else {
@@ -2615,7 +2853,8 @@ namespace KenseiECS {
             // Without filter listeners no user code runs before the world listeners.
             bool quiet = typeFilters == null || typeFilters.Listening == 0;
             var listeners = _eventListeners;
-            if (quiet && listeners.Length == 1 && !NotifyOpen(entityIndex, typeIndex, _generations[entityIndex])) {
+            int generation = _generations[entityIndex];
+            if (quiet && listeners.Length == 1 && !NotifyOpen(entityIndex, typeIndex, generation)) {
                 // As in OnComponentAddedNotifying: one world listener, nothing to keep.
                 if (typeFilters != null) {
                     if (alive) {
@@ -2636,7 +2875,9 @@ namespace KenseiECS {
                 return;
             }
 
-            int depth = BeginNotify(entityIndex, typeIndex, NotifyRemoved);
+            int depth = BeginNotify(entityIndex, generation, typeIndex, NotifyRemoved);
+            // Set once the listeners are being told: an exception from then on is a listener's.
+            bool telling = false;
             try {
                 if (typeFilters != null) {
                     if (alive) {
@@ -2645,13 +2886,37 @@ namespace KenseiECS {
                         UpdateFiltersOfDying(typeFilters, entityIndex, typeIndex);
                     }
                 }
-                // A filter listener may have unsubscribed every world listener.
-                if (_dispatch) {
-                    NotifyWorld(depth, NotifyRemoved, quiet);
+                // Still unposted, and not nested in a notification of the same entity and type: every
+                // listener is told (TellPending). Otherwise the listeners are chosen as before.
+                bool pending = TakePending(entityIndex, generation, typeIndex, NotifyRemoved);
+                IWorldEventListener[] told = null;
+                int first = 0;
+                int last = -1;
+                bool settled = quiet;
+                // (A filter listener may have unsubscribed every world listener.)
+                if (!pending && _dispatch) {
+                    told = NotifiedListeners(depth, entityIndex, generation, typeIndex, NotifyRemoved, ref settled, out first, out last);
                 }
-            } finally {
+                telling = true;
+                if (pending) {
+                    TellPending(depth, entityIndex, generation, typeIndex, NotifyRemoved);
+                } else if (told != null) {
+                    TellWorld(told, first, last, depth, entityIndex, generation, typeIndex, NotifyRemoved, settled);
+                }
+            } catch {
                 EndNotify(depth);
+                // As in OnComponentAddedNotifying: the held notification this one is nested in.
+                if (_unposted != 0) {
+                    PostUnposted();
+                }
+                if (telling) {
+                    // A listener of the removal threw: the removal is finished before the exception
+                    // goes on (see TellWorld). (A filter listener that threw has settled it already.)
+                    SettleAfterListenerThrew(entityIndex);
+                }
+                throw;
             }
+            EndNotify(depth);
 
             if (_componentCounts[entityIndex] == 0 && _alive[entityIndex]) {
                 DestroyEntityInternal(entityIndex);
@@ -2765,16 +3030,18 @@ namespace KenseiECS {
             var listeners = _eventListeners;
             if (listeners.Length == 1 && !NotifyOpen(entity.Index, LifecycleKey, entity.Generation)) {
                 // One listener and no notification of the entity in progress: nothing to keep (see
-                // NotifyWorld).
+                // TellWorld).
                 listeners[0].OnEntityCreated(entity.Index);
                 return;
             }
-            int depth = BeginNotify(entity.Index, LifecycleKey, NotifyCreated);
+            int depth = BeginNotify(entity.Index, entity.Generation, LifecycleKey, NotifyCreated);
             try {
-                NotifyWorld(depth, NotifyCreated, true);
-            } finally {
+                NotifyLifecycle(depth, entity.Index, entity.Generation, NotifyCreated, true);
+            } catch {
                 EndNotify(depth);
+                throw;
             }
+            EndNotify(depth);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2790,27 +3057,105 @@ namespace KenseiECS {
                 // Destroyed while CreateEntity or CopyEntity made it, with no world listener when it began:
                 // a listener subscribed since never heard of the entity (no OnEntityCreated follows), so it
                 // is not told of its destroy either.
+                // No notification of the destroy begins, so none finds an unposted one of the entity.
+                // The entry may name another entity than the one it was recorded for: one created
+                // since, with world listeners, to which a snapshot loaded in between gave the same slot
+                // and generation. A load empties the entries (DropUnannounced), but not the one a
+                // NextTick outside a runner, called by a listener inside nested creations, put out of
+                // its reach (ForgetUnannounced) before the load. Its creation, if held, is posted and
+                // sees that the entity is gone.
+                if (_unposted != 0) {
+                    PostUnposted();
+                }
                 return;
             }
             var listeners = _eventListeners;
-            if (listeners.Length == 1 && !NotifyOpen(entityIndex, LifecycleKey, _generations[entityIndex])) {
+            int generation = _generations[entityIndex];
+            if (listeners.Length == 1 && !NotifyOpen(entityIndex, LifecycleKey, generation)) {
                 // One listener and no notification of the entity in progress (its creation, for one):
-                // nothing to keep (see NotifyWorld).
+                // nothing to keep (see TellWorld).
                 listeners[0].OnEntityDestroyed(entityIndex);
                 return;
             }
-            int depth = BeginNotify(entityIndex, LifecycleKey, NotifyDestroyed);
+            int depth = BeginNotify(entityIndex, generation, LifecycleKey, NotifyDestroyed);
             try {
-                NotifyWorld(depth, NotifyDestroyed, true);
-            } finally {
+                NotifyLifecycle(depth, entityIndex, generation, NotifyDestroyed, true);
+            } catch {
                 EndNotify(depth);
+                throw;
             }
+            EndNotify(depth);
         }
 
-        // Starts a world listener notification about the slot's entity and the key (see NotifyFrame);
-        // the caller ends it with EndNotify, also when an exception leaves (a finally).
+        // Starts a world listener notification about the slot's entity (generation: the slot's current
+        // one, which every caller has read already) and the key (see NotifyFrame); the caller ends it
+        // with EndNotify, also when an exception leaves (in a handler). The notification is the pending
+        // one (see _unposted). The one that was pending till now, which this one is nested in or
+        // follows, is held if none of its listeners was told yet and nothing is held, and posted
+        // otherwise. Returns the depth the notification has in _notify once it is posted.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private int BeginNotify(int slot, int key, int kind) {
+        private int BeginNotify(int slot, int generation, int key, int kind) {
+            int below = _unposted;
+            if ((below & UnpostedPending) != 0) {
+                below = HoldOrPostPending();
+            }
+            _pendingSlot = slot;
+            _pendingGeneration = generation;
+            _pendingKey = key;
+            _pendingKind = kind;
+            _pendingTold = -1;
+            _unposted = below | UnpostedPending;
+            // Above the frames of _notify and the held notification, if there is one.
+            return _notifyDepth + (below >> 1);
+        }
+
+        // BeginNotify for a notification whose listeners are told only after other notifications ran
+        // inside it (the creation of an entity: its components are added first): it starts as the
+        // held one, so that those can be pending above it.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int BeginHeld(int slot, int generation, int key, int kind) {
+            if (_unposted != 0) {
+                PostUnposted();
+            }
+            _heldSlot = slot;
+            _heldGeneration = generation;
+            _heldKey = key;
+            _heldKind = kind;
+            _unposted = UnpostedHeld;
+            return _notifyDepth;
+        }
+
+        // Makes room for a new pending notification: the pending one is held when none of its
+        // listeners was told and nothing is held (UnpostedHeld is returned), otherwise everything
+        // unposted is posted (0).
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private int HoldOrPostPending() {
+            if (_unposted != UnpostedPending || _pendingTold >= 0) {
+                PostUnposted();
+                return 0;
+            }
+            _heldSlot = _pendingSlot;
+            _heldGeneration = _pendingGeneration;
+            _heldKey = _pendingKey;
+            _heldKind = _pendingKind;
+            return UnpostedHeld;
+        }
+
+        // Writes the unposted notifications to _notify, as the frames they stand for (see _unposted):
+        // the held one, then the pending one.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void PostUnposted() {
+            int unposted = _unposted;
+            if ((unposted & UnpostedHeld) != 0) {
+                PostFrame(_heldSlot, _heldGeneration, _heldKey, _heldKind, -1);
+            }
+            if ((unposted & UnpostedPending) != 0) {
+                PostFrame(_pendingSlot, _pendingGeneration, _pendingKey, _pendingKind, _pendingTold);
+            }
+            _unposted = 0;
+        }
+
+        private void PostFrame(int slot, int generation, int key, int kind, int told) {
             int depth = _notifyDepth;
             var frames = _notify;
             if (depth == frames.Length) {
@@ -2818,13 +3163,60 @@ namespace KenseiECS {
             }
             ref var frame = ref frames[depth];
             frame.Slot = slot;
-            frame.Generation = _generations[slot];
+            frame.Generation = generation;
             frame.Key = key;
             frame.Kind = kind;
-            frame.Told = -1;
-            frame.Last = -2;
+            frame.Told = told;
+            // Once a listener was told, the listeners are every listener subscribed (they have not
+            // changed since, or the notification would have been posted then).
+            frame.Last = told >= 0 ? _eventListeners.Length - 1 : -2;
             _notifyDepth = depth + 1;
-            return depth;
+        }
+
+        // The notification the caller began (BeginNotify or BeginHeld: slot, generation, key, kind) is
+        // about to tell its listeners. True when it is still unposted and not nested in a notification
+        // of the same slot and key: it is the pending one then (again, if it was held while others
+        // ran inside it), and TellPending tells it. Otherwise it is in _notify when this returns.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TakePending(int slot, int generation, int key, int kind) {
+            int unposted = _unposted;
+            // The usual cases first: the pending one, with nothing held or above a held notification
+            // of another key (a component of an entity being created), which it cannot be nested in.
+            if (unposted != UnpostedPending
+                && (unposted != (UnpostedPending | UnpostedHeld) || _heldKey == key)
+                && !TakeUnposted(unposted, slot, generation, key, kind)) {
+                return false;
+            }
+            if (NotifyOpenBelow(_notifyDepth, slot, key, generation)) {
+                PostUnposted();
+                return false;
+            }
+            return true;
+        }
+
+        // TakePending when the caller's notification is not simply the pending one: false when it is
+        // posted (now, if it is nested in the held one), true when it is the pending one on return.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool TakeUnposted(int unposted, int slot, int generation, int key, int kind) {
+            if (unposted == 0) {
+                return false;
+            }
+            if (unposted == UnpostedHeld) {
+                // The held notification is the caller's: every one begun inside it has ended.
+                _pendingSlot = slot;
+                _pendingGeneration = generation;
+                _pendingKey = key;
+                _pendingKind = kind;
+                _pendingTold = -1;
+                _unposted = UnpostedPending;
+                return true;
+            }
+            if (_heldSlot == slot && _heldKey == key && _heldGeneration == generation) {
+                // Nested in the held one.
+                PostUnposted();
+                return false;
+            }
+            return true;
         }
 
         // The listeners a notification tells once the listeners changed since it began (or since the
@@ -2906,11 +3298,42 @@ namespace KenseiECS {
             }
         }
 
-        // A notification of the entity (slot and generation) and the key is in progress.
+        // A notification of the entity (slot and generation) and the key is in progress, the unposted
+        // ones included. The callers that find one begin their own (BeginNotify), and that one finds
+        // it again when it is told (TakePending), which posts.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool NotifyOpen(int slot, int key, int generation) {
+            int unposted = _unposted;
+            int posted = _notifyDepth;
+            // Nothing in progress at all, the usual case, is one test.
+            if ((posted | unposted) == 0) {
+                return false;
+            }
+            // Nor is only a held notification of another key (the creation of an entity, asked for
+            // one of its components) the one looked for.
+            if (posted == 0 && unposted == UnpostedHeld && _heldKey != key) {
+                return false;
+            }
+            return AnyNotifyOpen(slot, key, generation);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool AnyNotifyOpen(int slot, int key, int generation) {
+            int unposted = _unposted;
+            if ((unposted & UnpostedPending) != 0 && _pendingSlot == slot && _pendingKey == key && _pendingGeneration == generation) {
+                return true;
+            }
+            if ((unposted & UnpostedHeld) != 0 && _heldSlot == slot && _heldKey == key && _heldGeneration == generation) {
+                return true;
+            }
+            return NotifyOpenBelow(_notifyDepth, slot, key, generation);
+        }
+
+        // The same among the notifications below `depth`: the ones notification `depth` is nested in.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool NotifyOpenBelow(int depth, int slot, int key, int generation) {
             var frames = _notify;
-            for (int f = _notifyDepth - 1; f >= 0; f--) {
+            for (int f = depth - 1; f >= 0; f--) {
                 if (frames[f].Slot == slot && frames[f].Key == key && frames[f].Generation == generation) {
                     return true;
                 }
@@ -2918,12 +3341,45 @@ namespace KenseiECS {
             return false;
         }
 
-        // Also drops the notifications above it that an exception left open.
+        // Ends the notification BeginNotify or BeginHeld began at `depth`. While anything is unposted,
+        // that notification is: the pending one, or the held one when nothing is pending (every
+        // notification begun inside it has ended before this one does, also when an exception leaves:
+        // the callers end theirs in a handler); a held one below the pending one is the notification
+        // this one is nested in, and stays. The callers end the notification after the try and in
+        // its catch, not in a finally: the JIT calls a finally of this size as a function on the way
+        // out without an exception, which costs more than the notification itself.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void EndNotify(int depth) {
+            int unposted = _unposted;
+            if ((unposted & UnpostedPending) != 0) {
+                _unposted = unposted & UnpostedHeld;
+            } else {
+                EndHeldOrPosted(depth, unposted);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void EndHeldOrPosted(int depth, int unposted) {
+            if (unposted == 0) {
+                EndPosted(depth);
+            } else {
+                // The held one, the caller's.
+                _unposted = 0;
+            }
+        }
+
+        // Also drops the notifications above it that an exception left open. The arrays are cleared
+        // only when set (a listener subscribed or unsubscribed during the notification): on IL2CPP a
+        // store into a reference field calls the GC write barrier, a store of null too.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void EndPosted(int depth) {
             ref var frame = ref _notify[depth];
-            frame.Base = null;
-            frame.Listeners = null;
+            if (frame.Base != null) {
+                frame.Base = null;
+            }
+            if (frame.Listeners != null) {
+                frame.Listeners = null;
+            }
             _notifyDepth = depth;
         }
 
@@ -2962,63 +3418,112 @@ namespace KenseiECS {
         //
         // If a listener of a removal throws, the removal is finished before the exception goes on:
         // the entity that lost its last component is destroyed (SettleAfterListenerThrew).
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private void NotifyWorld(int depth, int kind, bool settled) {
-            var frames = _notify;
-            int first = 0;
-            int last;
-            IWorldEventListener[] listeners;
-            if (frames[depth].Last == -2) {
+        //
+        // Two halves, both inlined into the notification they serve (OnComponentAddedNotifying,
+        // OnComponentRemovedNotifying, NotifyLifecycle), where the kind and, for an entity's lifecycle,
+        // the key are constants: NotifiedListeners chooses the listeners, TellWorld calls them. The
+        // slot, generation and key are the ones the notification began with (BeginNotify).
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private IWorldEventListener[] NotifiedListeners(int depth, int slot, int generation, int key, int kind,
+            ref bool settled, out int first, out int last) {
+            // No user code runs here, so the frame stays where it is.
+            ref var frame = ref _notify[depth];
+            first = 0;
+            if (frame.Last == -2) {
+                if (frame.Base == null && !NotifyOpenBelow(depth, slot, key, generation)) {
+                    // The usual case, decided here without the call: no listener subscribed or
+                    // unsubscribed since the change and it is not nested in a notification of the same
+                    // entity and key, so every listener is told (what ResolveNotify would choose).
+                    var current = _eventListeners;
+                    last = current.Length - 1;
+                    frame.Last = last;
+                    return current;
+                }
                 last = ResolveNotify(depth, kind);
-                listeners = frames[depth].Listeners ?? _eventListeners;
-            } else {
-                // A removal FinishRemovalsOfSlot has told (some of) the listeners of already, before the
-                // filter update that runs before it here was over: go on after them.
-                last = frames[depth].Last;
-                listeners = frames[depth].Listeners ?? frames[depth].Base ?? _eventListeners;
-                first = frames[depth].Told + 1;
-                settled = false;
+                return frame.Listeners ?? _eventListeners;
             }
-            int slot = frames[depth].Slot;
-            int generation = frames[depth].Generation;
-            int key = frames[depth].Key;
+            // A removal FinishRemovalsOfSlot has told (some of) the listeners of already, before the
+            // filter update that runs before it here was over: go on after them.
+            last = frame.Last;
+            first = frame.Told + 1;
+            settled = false;
+            return frame.Listeners ?? frame.Base ?? _eventListeners;
+        }
 
-            try {
-                for (int i = first; i <= last; i++) {
-                    // FinishRemovalsOfSlot, run by a listener's CreateEntity, may have told the rest.
-                    if (i <= _notify[depth].Told) {
-                        continue;
-                    }
-                    if ((i != 0 || !settled) && !ChangeHolds(slot, generation, key, kind)) {
-                        return;
-                    }
-                    var listener = listeners[i];
-                    _notify[depth].Told = i;
-                    switch (kind) {
-                        case NotifyAdded:
-                            listener.OnComponentAdded(slot, key);
-                            break;
-                        case NotifyRemoved:
-                            listener.OnComponentRemoved(slot, key);
-                            break;
-                        case NotifyCreated:
-                            listener.OnEntityCreated(slot);
-                            break;
-                        default:
-                            listener.OnEntityDestroyed(slot);
-                            break;
-                    }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void TellWorld(IWorldEventListener[] listeners, int first, int last, int depth, int slot, int generation,
+            int key, int kind, bool settled) {
+            for (int i = first; i <= last; i++) {
+                // FinishRemovalsOfSlot, run by a listener's CreateEntity, may have told the rest
+                // (of a removal only: no one else moves the position of a notification).
+                if (kind == NotifyRemoved && i <= _notify[depth].Told) {
+                    continue;
                 }
-            } catch {
-                if (kind == NotifyRemoved) {
-                    EndNotify(depth);
-                    SettleAfterListenerThrew(slot);
+                if ((i != 0 || !settled) && !ChangeHolds(slot, generation, key, kind)) {
+                    return;
                 }
-                throw;
+                var listener = listeners[i];
+                _notify[depth].Told = i;
+                switch (kind) {
+                    case NotifyAdded:
+                        listener.OnComponentAdded(slot, key);
+                        break;
+                    case NotifyRemoved:
+                        listener.OnComponentRemoved(slot, key);
+                        break;
+                    case NotifyCreated:
+                        listener.OnEntityCreated(slot);
+                        break;
+                    default:
+                        listener.OnEntityDestroyed(slot);
+                        break;
+                }
             }
         }
 
-        // Chooses the listeners notification `depth` tells (see NotifyWorld) and returns the position of
+        // TellWorld for the pending notification, not nested in one of the same entity and key
+        // (TakePending): every listener is told, and while the notification stays unposted the change
+        // is not checked before a listener and nothing is written to _notify (see _unposted). Once a
+        // listener made it be posted, the rest goes through TellWorld, from the frame PostUnposted wrote.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void TellPending(int depth, int slot, int generation, int key, int kind) {
+            var listeners = _eventListeners;
+            for (int i = 0; i < listeners.Length; i++) {
+                if (_unposted == 0) {
+                    TellWorld(listeners, i, listeners.Length - 1, depth, slot, generation, key, kind, false);
+                    return;
+                }
+                var listener = listeners[i];
+                _pendingTold = i;
+                switch (kind) {
+                    case NotifyAdded:
+                        listener.OnComponentAdded(slot, key);
+                        break;
+                    case NotifyRemoved:
+                        listener.OnComponentRemoved(slot, key);
+                        break;
+                    case NotifyCreated:
+                        listener.OnEntityCreated(slot);
+                        break;
+                    default:
+                        listener.OnEntityDestroyed(slot);
+                        break;
+                }
+            }
+        }
+
+        // OnEntityCreated or OnEntityDestroyed (kind) of notification `depth`, about the slot's entity.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void NotifyLifecycle(int depth, int slot, int generation, int kind, bool settled) {
+            if (TakePending(slot, generation, LifecycleKey, kind)) {
+                TellPending(depth, slot, generation, LifecycleKey, kind);
+                return;
+            }
+            var listeners = NotifiedListeners(depth, slot, generation, LifecycleKey, kind, ref settled, out int first, out int last);
+            TellWorld(listeners, first, last, depth, slot, generation, LifecycleKey, kind, settled);
+        }
+
+        // Chooses the listeners notification `depth` tells (see NotifiedListeners) and returns the position of
         // the last one. Frame.Listeners is set when they are not the current array.
         private int ResolveNotify(int depth, int kind) {
             var frames = _notify;
@@ -3078,6 +3583,7 @@ namespace KenseiECS {
 
         // The change of a notification still holds: the slot holds the same entity, and it has (or
         // lacks) the component, or is alive (or dead). False once the world was destroyed.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool ChangeHolds(int slot, int generation, int key, int kind) {
             var generations = _generations;
             if (generations == null || generations[slot] != generation) {

@@ -474,6 +474,18 @@
       "match": [{"module": "generator", "kind": "known", "key": "NF12"}]
     },
     {
+      "id": "NF13", "group": "stand", "source": "stand", "module": "generator", "severity": "high", "configs": ["rel", "dbg"],
+      "title": "A hand-written override of a generated Init whose base.Init(world, shared) is bound by C# to another Init overload (Init(World, SharedData, int extra = 0), Init(World, object), ... in a class between, or in the generated base itself when its generated Init is an override): the override looks right, the generated Init never runs and the base fields stay null without a diagnostic",
+      "example": "partial class Root { [Pool] protected ComponentPool<A> _a; } class Helper : Root { public void Init(World w, SharedData s, int extra = 0) {} } class Leaf : Helper { public override void Init(World w, SharedData s) { base.Init(w, s); /* Helper.Init(w, s, 0) */ } } /* Root._a == null, no KECS013 */",
+      "note": "Present since 2.2.0, which made an override of a generated Init possible. Found by the generator module as finding GEN-1ab62b, and only against the 2.1 tree, which rejected every such override (CS0506): a lost compiler signal there, while the run on the tree itself said nothing, because the oracle took a hand-written Init whose call an overload takes for the program's own business. Up to 2.4.0 the documents give KECS013 only to an override without a base.Init in the class (the check is syntactic): a contract question. 2.5.0 binds the calls in the compilation with the generated code and reports KECS013 on the call; a missing warning is a defect there (claim kecs013-call-diverted-250). The same check closes the 2.1 layout over a hand-written override of a generated Init, where an overload next to that override took the base.Init of OnInit (KECS006, covered by KenseiECS.Generators.Tests: the stand model has one Init member per class). Layouts F-hand-leaf-override-call-diverted/optional, /object, /params, /inparam, /lib and F-hand-mid-override-call-diverted, controls F-hand-leaf-override-generic-helper, F-hand-leaf-override-overload-next-to-generated and F-hand-leaf-override-overload-above-generated; mutants override-call-diverted-silent-250 and base-call-bound-before-generation-250.",
+      "contract": [
+        {"versions": "2.2.0-2.4.0", "status": "question", "basis": "the documents give KECS013 to an override of a generated Init without a base.Init call in the class (2.2.2: 'also syntactic'); where the call is written and goes elsewhere they promise nothing"},
+        {"versions": ">=2.5.0", "status": "defect", "basis": "guide 2.5.0: when C# binds every base.Init call of such an override to another Init overload, the generated Init does not run either, and that is KECS013 as well"}
+      ],
+      "fixedIn": "2.5.0",
+      "match": [{"module": "generator", "kind": "known", "key": "NF13"}]
+    },
+    {
       "id": "U-DEVDEFINE", "group": "stand", "source": "stand", "module": "unity", "severity": "low", "configs": ["rel", "dbg"],
       "title": "A release player build with KENSEI_DEBUG and a hand-written DEVELOPMENT_BUILD (extraScriptingDefines, csc.rsp or Additional Compiler Arguments) gets past the #error: KenseiECS.dll with validation goes into a release player",
       "example": "options.extraScriptingDefines = new[] { \"KENSEI_DEBUG\", \"DEVELOPMENT_BUILD\" }; BuildPipeline.BuildPlayer(options); /* passes */",
@@ -511,6 +523,17 @@
         {"module": "contracts", "kind": "question", "key": "q:state:CommandBuffer.Remove<CA>(PendingEntity)@null-entity:IOE"},
         {"module": "contracts", "kind": "question", "key": "q:state:CommandBuffer.DestroyEntity(PendingEntity)@null-entity:IOE"}
       ]
+    },
+    {
+      "id": "C-ROLLBACK-DESTROY", "group": "stand", "source": "review of the 2.5.0 candidate", "module": "contracts", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "2.5.0 candidate: after a rollback (Clear, then WorldSerializer.Load) an entity that the restored generations give the handle of one a CreateEntity was making without world listeners and never announced (its creation threw, or a listener inside it made the rollback) is taken for that one: world listeners hear its OnEntityCreated and no OnEntityDestroyed",
+      "example": "pool<A>.AddListener(OnAdded -> throw); try { w.CreateEntity(new A()); } catch {} /* recorded as never announced */ w.Clear(); s.Load(w, ms); w.DestroyEntity(restored); w.AddEventListener(l); var e = w.CreateEntity(new A()); /* same handle */ w.DestroyEntity(e); /* l: OnEntityCreated, no OnEntityDestroyed */",
+      "note": "Found by the review of the 2.5.0 candidate (commit 2a21fa8); not in a release: 2.4.0 kept no record of the creations it had not announced and told world listeners of every destroy, and the probe passes there. The 2.5.0 work records a CreateEntity or CopyEntity made without world listeners until its OnEntityCreated (World._unannounced), and the record of one that a listener made throw stays until the next NextTick or the end of the outermost SystemsRunner.Run. A snapshot restores generations, so the next entity created in that slot may get the recorded handle. Fixed before the release: Load drops the records (World.DropUnannounced), and a creation still running when a listener inside it rolls the world back no longer puts back the record of the creation it is nested in when it returns. Written in world-events.md of 2.5.0 (claim rollback/announced-entity-destroyed, since 2.5.0). Probe rollback/announced-entity-destroyed of Stand/contracts/src/DiagnosticsReview240.cs (the failed creation, and the rollback inside nested creations); mutants mut-load-keeps-unannounced and mut-unannounced-outer-restored.",
+      "contract": [
+        {"versions": ">=2.5.0", "status": "defect", "basis": "world-events.md 2.5.0: an entity to which the restored generations give the same handle again is announced, and gets its OnEntityDestroyed, like any other"}
+      ],
+      "fixedIn": "2.5.0",
+      "match": [{"module": "contracts", "kind": "known", "key": "C-ROLLBACK-DESTROY"}]
     },
     {
       "id": "RV1", "mustCatchOn": "2.4.0", "group": "review-240", "source": "review of 2.4.0", "module": "contracts", "severity": "high", "configs": ["rel", "dbg"],

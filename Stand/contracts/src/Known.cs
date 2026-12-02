@@ -110,6 +110,16 @@ namespace Stand.Contracts {
             Review("RV5", "change-version:", "The change counter is an int that overflows: after int.MaxValue writes ChangedSince misses changes and reports old components as changed"),
             Review("RV6", "playback:", "Commands a listener records into a CommandBuffer during its Playback: the 17th entity they create throws IndexOutOfRangeException"),
             Review("RV7", "run:", "A OneFrame cleanup that throws while a system's exception is on its way out of Run replaces that exception and keeps the OneFrame types after it from being cleaned"),
+            // Found by the review of the 2.5.0 candidate (not in 2.4.0, which announced every destroy): the probe
+            // rollback/announced-entity-destroyed of DiagnosticsReview240.
+            new KnownDefect {
+                Id = "C-ROLLBACK-DESTROY", FoundIn = "2.5.0 candidate (review of the listener dispatch)", Shows = "both",
+                Title = "After a rollback (Clear, Load) an entity that gets the handle of one a CreateEntity was making and never announced (its creation threw, or still runs further out) is taken for that one: world listeners hear its OnEntityCreated and no OnEntityDestroyed",
+                Match = f => Id(f).StartsWith("rollback:announced-entity-destroyed", StringComparison.Ordinal) && f.Rule == "review-240",
+                NotChecked = m => m.Diag == null ? "the diagnostics did not run"
+                    : m.Diag.Review240 == null || !m.Diag.Review240.Any(p => p.Id == "rollback/announced-entity-destroyed" && (p.Status == "ok" || p.Status == "violated"))
+                        ? "the probe of this finding did not run on this version" : null
+            },
         };
 
         private static KnownDefect Review(string id, string prefix, string title) {

@@ -261,6 +261,9 @@ namespace KenseiECS {
             Array.Copy(old, grown, old.Length);
             grown[old.Length] = listener;
             KeepListenersOfRunningRemovals();
+            if (_listeners == null) {
+                _world.OnPoolListening(1);
+            }
             _listeners = grown;
             _frames ??= new HookFrame[4];
             _addHooks = true;
@@ -280,6 +283,7 @@ namespace KenseiECS {
             KeepListenersOfRunningRemovals();
             if (old.Length == 1) {
                 _listeners = null;
+                _world.OnPoolListening(-1);
                 RefreshHooks();
                 return;
             }
@@ -314,6 +318,9 @@ namespace KenseiECS {
             // through the interface map is invisible to trimming. One boxing allocation per hook.
             _autoReset = (object)default(T) as IAutoReset<T>;
             _autoCopy = (object)default(T) as IAutoCopy<T>;
+            if (_autoCopy != null) {
+                world.OnAutoCopyPool();
+            }
 
             // The component names its owner class (a closed generic, so AOT compiles it with the type).
             if (typeof(IPooledListComponent<T>).IsAssignableFrom(typeof(T))) {
@@ -1059,7 +1066,7 @@ namespace KenseiECS {
             return saved;
         }
 
-        internal override void WriteComponents(System.IO.BinaryWriter writer, object formatter) {
+        internal override void WriteComponents(System.IO.BinaryWriter writer, object formatter, bool all, byte[] block) {
             var typed = formatter as IComponentFormatter<T>;
             if (typed == null && !IsBlittable) {
                 ThrowNoFormatter();
@@ -1067,58 +1074,155 @@ namespace KenseiECS {
 
             var entities = _denseEntities;
             var data = _denseData;
+            int record = sizeof(int) + ByteSize;
+            if (typed != null || record > block.Length) {
+                for (int i = 0; i < _count; i++) {
+                    if (!all && !_world.HoldsComponent(entities[i], _typeIndex)) {
+                        continue;
+                    }
+                    writer.Write(entities[i]);
+                    if (typed != null) {
+                        typed.Write(writer, ref data[i]);
+                    } else {
+                        writer.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(
+                            System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref data[i], 1)));
+                    }
+                }
+                return;
+            }
+
+            // Raw bytes: the same stream (entity index, little-endian as BinaryWriter writes it, then
+            // the component), collected in the block and written when it is full.
+            int used = 0;
             for (int i = 0; i < _count; i++) {
-                if (!_world.HoldsComponent(entities[i], _typeIndex)) {
+                if (!all && !_world.HoldsComponent(entities[i], _typeIndex)) {
                     continue;
                 }
-                writer.Write(entities[i]);
-                if (typed != null) {
-                    typed.Write(writer, ref data[i]);
-                } else {
-                    writer.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(
-                        System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref data[i], 1)));
+                if (used + record > block.Length) {
+                    writer.Write(block, 0, used);
+                    used = 0;
                 }
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(new Span<byte>(block, used, sizeof(int)), entities[i]);
+                System.Runtime.InteropServices.MemoryMarshal.AsBytes(
+                    System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref data[i], 1))
+                    .CopyTo(new Span<byte>(block, used + sizeof(int), ByteSize));
+                used += record;
+            }
+            if (used != 0) {
+                writer.Write(block, 0, used);
             }
         }
 
-        // generation is the generation of the entity the snapshot restored into the slot, 0 when it
-        // restored none there (a malformed stream; the component is added as before).
-        internal override void ReadComponent(System.IO.BinaryReader reader, int entityIndex, object formatter, int generation) {
+        // Size of T as raw bytes (what MemoryMarshal.AsBytes gives), 0 when it holds references.
+        private static readonly int ByteSize = MeasureByteSize();
+
+        private static int MeasureByteSize() {
+            if (!IsBlittable) {
+                return 0;
+            }
+            T probe = default;
+            return System.Runtime.InteropServices.MemoryMarshal.AsBytes(
+                System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref probe, 1)).Length;
+        }
+
+        internal override void ReadComponents(System.IO.BinaryReader reader, int count, object formatter, int[] restored,
+            int releases, byte[] block) {
             var typed = formatter as IComponentFormatter<T>;
             if (typed == null && !IsBlittable) {
                 ThrowNoFormatter();
             }
 
-            T value;
-            if (typed != null) {
-                typed.Read(reader, out value);
-            } else {
-                value = default;
-                var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(
-                    System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref value, 1));
-                int read = 0;
-                while (read < bytes.Length) {
-                    int n = reader.Read(bytes.Slice(read));
-                    if (n <= 0) {
-                        throw new System.IO.EndOfStreamException($"Snapshot ended inside a {typeof(T).Name} component");
+            int size = ByteSize;
+            int record = sizeof(int) + size;
+            if (typed != null || record > block.Length) {
+                for (int i = 0; i < count; i++) {
+                    int entityIndex = reader.ReadInt32();
+                    T value;
+                    if (typed != null) {
+                        typed.Read(reader, out value);
+                    } else {
+                        value = default;
+                        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(
+                            System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref value, 1));
+                        int read = 0;
+                        while (read < bytes.Length) {
+                            int n = reader.Read(bytes.Slice(read));
+                            if (n <= 0) {
+                                ThrowEndedInside();
+                            }
+                            read += n;
+                        }
                     }
-                    read += n;
+                    Restore(entityIndex, value, restored, releases);
                 }
+                return;
             }
 
+            // Raw bytes: as many whole components as the block takes are read at once and then
+            // restored one by one, as they are when read one by one.
+            int perBlock = block.Length / record;
+            int remaining = count;
+            while (remaining > 0) {
+                int batch = remaining < perBlock ? remaining : perBlock;
+                int want = batch * record;
+                int got = 0;
+                while (got < want) {
+                    int n = reader.Read(block, got, want - got);
+                    if (n <= 0) {
+                        break;
+                    }
+                    got += n;
+                }
+                int whole = got / record;
+                for (int r = 0; r < whole; r++) {
+                    int at = r * record;
+                    int entityIndex = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(
+                        new ReadOnlySpan<byte>(block, at, sizeof(int)));
+                    T value = System.Runtime.InteropServices.MemoryMarshal.Read<T>(
+                        new ReadOnlySpan<byte>(block, at + sizeof(int), size));
+                    Restore(entityIndex, value, restored, releases);
+                }
+                if (got < want) {
+                    // The stream ended in this block. The components before the end were restored;
+                    // the end is reported as it is when the next one is read alone: inside its entity
+                    // index by the reader (it has nothing left to read), inside its value here.
+                    if (got - whole * record < sizeof(int)) {
+                        reader.ReadInt32();
+                    }
+                    ThrowEndedInside();
+                }
+                remaining -= batch;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowEndedInside() {
+            throw new System.IO.EndOfStreamException($"Snapshot ended inside a {typeof(T).Name} component");
+        }
+
+        // One component of a snapshot: generation is the generation of the entity the snapshot
+        // restored into the slot, 0 when it restored none there (a malformed stream; the component is
+        // added as before).
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void Restore(int entityIndex, T value, int[] restored, int releases) {
+            int generation = (uint)entityIndex < (uint)restored.Length ? restored[entityIndex] : 0;
             if (generation != 0) {
                 // Pool and filter listeners run during Load. One of a component restored before may
                 // have destroyed the entity, and put an entity of its own into the slot: the rest of
                 // the restored entity's components are dropped then, as CreateEntity and CopyEntity
-                // drop them, instead of landing on the freed slot or on that other entity.
-                if (!_world.IsAlive(new Entity(entityIndex, generation))) {
+                // drop them, instead of landing on the freed slot or on that other entity. No entity
+                // was destroyed while the world has released no slot since the entities were restored
+                // (World.Releases), so the entity is looked at only after it did.
+                if (_world.Releases != releases && !_world.IsAlive(new Entity(entityIndex, generation))) {
                     return;
                 }
                 // Or it has added this component already (a listener that derives one component from
                 // another, in a world wired like the saved one): the stored value is the one to restore.
                 // The entity's mask tells, not the pool: a component an interrupted DestroyEntity left
                 // in the pool belongs to no entity (Load refuses such a world, and Add throws for it).
-                if (_world.HasComponentBit(entityIndex, _typeIndex)) {
+                // The pool is asked first all the same: a component that is not in it is not in the
+                // mask either, and Add reads the same sparse entry next.
+                if (Has(entityIndex) && _world.HasComponentBit(entityIndex, _typeIndex)) {
                     RestoreOver(entityIndex, value);
                     return;
                 }

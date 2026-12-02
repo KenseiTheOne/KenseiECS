@@ -10,6 +10,6 @@ diff --git a/KenseiECS.Generators/SystemInjectionGenerator.cs b/KenseiECS.Genera
 +++ b/KenseiECS.Generators/SystemInjectionGenerator.cs
 @@ -375,5 +375,5 @@
                          // (Init(in World, SharedData), Init(World, object), ...): the base Init still never runs.
--                        var taker = OverloadTakingBaseInitCalls(symbol);
+-                        var taker = DivertedBaseInitCall(symbol).Taker;
 +                        IMethodSymbol taker = null;
                          if (taker != null) {
