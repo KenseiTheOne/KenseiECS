@@ -1,0 +1,21 @@
+Mutant: mut-clear-after-destroy-251
+Since: 2.5.1
+Version-note: World of 2.5.1 (records of the creations in progress kept exact, Clear and Load end the work in progress); mut-clear-after-destroy-250 is the same mutant for 2.5.0
+Class: revert of a 2.2.1 fix (G2)
+Configs: rel, dbg
+Expect: known G2 found
+Why: World.Clear after Destroy no longer throws ObjectDisposedException; the docs keep the promise
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -853,9 +853,6 @@
+         /// </summary>
+         /// <exception cref="ObjectDisposedException"> When the world was destroyed. </exception>
+         public void Clear() {
+-            if (IsDestroyed) {
+-                throw new ObjectDisposedException(nameof(World), "World.Clear after World.Destroy: a destroyed world has nothing to clear");
+-            }
+             // Clear tells no listener: nothing still running tells them more of the entities it removes.
+             AbandonWorkInProgress();
+             // Increment generations for ALL used slots to invalidate stale handles.

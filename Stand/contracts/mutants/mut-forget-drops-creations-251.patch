@@ -1,0 +1,21 @@
+Mutant: mut-forget-drops-creations-251
+Since: 2.5.1
+Version-note: rolls back a fix of 2.5.1; 2.5.0 has the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.5.0 (review of the 2.5.0 release)
+Configs: rel, dbg
+Expect: known C-CREATION-NEXTTICK found
+Expect: defect creation:next-tick-keeps-unannounced repro-verified
+Why: NextTick outside a runner and the end of the outermost Run forget the records of the creations still in progress as well (as 2.5.0 did), not only the entities of creations an exception cut: a world listener subscribed afterwards is told the destroy of an entity still being created
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -287,6 +287,8 @@
+         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         private void ForgetCut() {
+             _cutCount = 0;
++            _unannounced = default;
++            _unannouncedDepth = 0;
+         }
+ 
+         private void DropUnannounced() {

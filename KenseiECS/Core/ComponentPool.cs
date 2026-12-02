@@ -1024,14 +1024,15 @@ namespace KenseiECS {
             slot = value;
         }
 
+        // CopyEntity (World.CopyEachComponent), which has checked that the copy (dstEntityIndex) is alive.
         internal override void CopyTo(int srcEntityIndex, int dstEntityIndex) {
             if (!Has(srcEntityIndex)) {
                 return;
             }
 
             var value = Get(srcEntityIndex);
-            if (_autoCopy != null) {
-                _autoCopy.AutoCopy(ref value);
+            if (_autoCopy != null && !AutoCopyKeepsCopy(ref value, dstEntityIndex)) {
+                return;
             }
 
             if (Has(dstEntityIndex)) {
@@ -1049,6 +1050,19 @@ namespace KenseiECS {
             } else {
                 Add(dstEntityIndex, value);
             }
+        }
+
+        // AutoCopy is user code: if it destroyed the copy, cleared the world or restored a snapshot (which
+        // may give the copy's handle to a restored entity), the value goes nowhere: not to a freed slot,
+        // nor to an entity that now has the handle. False then. (If it destroyed the source, the value read
+        // before is stored, and the copy stops after it, as after a listener: World.CopyEachComponent.)
+        private bool AutoCopyKeepsCopy(ref T value, int dstEntityIndex) {
+            var world = _world;
+            int releases = world.Releases;
+            int clears = world.Clears;
+            var copy = world.GetEntity(dstEntityIndex);
+            _autoCopy.AutoCopy(ref value);
+            return world.Releases == releases || world.CopyTargetHolds(copy, clears);
         }
 
         // Unmanaged components are written as raw bytes; anything else needs a

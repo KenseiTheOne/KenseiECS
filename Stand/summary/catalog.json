@@ -536,6 +536,40 @@
       "match": [{"module": "contracts", "kind": "known", "key": "C-ROLLBACK-DESTROY"}]
     },
     {
+      "id": "C-CREATION-NEXTTICK", "mustCatchOn": "2.5.0", "group": "stand", "source": "review of the 2.5.0 release", "module": "contracts", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "2.5.0: a NextTick outside a runner or a SystemsRunner.Run that a listener calls inside a CreateEntity or CopyEntity (begun without world listeners) makes the world forget every entity still being created: a world listener subscribed since is told the destroy of such an entity, and after a rollback (Clear, Load) an announced entity that got the handle of an outer creation's entity gets no OnEntityDestroyed",
+      "example": "pool<A>.AddListener(OnAdded -> { w.NextTick(); w.AddEventListener(l); w.DestroyEntity(e); }); w.CreateEntity(new A()); /* l: OnEntityDestroyed without OnEntityCreated */",
+      "note": "Found after the 2.5.0 release. The 2.5.0 record of the entities a CreateEntity or CopyEntity is making without world listeners (World._unannounced) was set and restored without a handler, so NextTick outside a runner and the end of the outermost SystemsRunner.Run dropped every entry to clear the ones an exception had left, also the entries of creations still running further out on the stack (a listener of a component of an entity being created called them). The destroy of such an entity was then told to a world listener subscribed meanwhile, and, with a rollback after the NextTick, a creation nested in another put back the outer one's entry after the load had emptied the others, so the announced entity the snapshot gave that handle had its destroy told to no one. 2.5.1 keeps the entries of the creations in progress exact (each creation restores what it found, also through its handler) and keeps the entries an exception left in a list of their own, which NextTick and the end of the outermost Run forget. Probes rollback/next-tick-inside-creations and creation/next-tick-keeps-unannounced of Stand/contracts/src/DiagnosticsReview240.cs; mutants mut-forget-drops-creations-251 and mut-unannounced-outer-restored-251.",
+      "contract": [
+        {"versions": ">=2.5.0", "status": "defect", "basis": "world-events.md 2.5.0: neither does a world listener subscribed while the entity was being made ... This holds for every entity still being created; an entity to which the restored generations give the same handle again is announced, and gets its OnEntityDestroyed, like any other"}
+      ],
+      "fixedIn": "2.5.1",
+      "match": [{"module": "contracts", "kind": "known", "key": "C-CREATION-NEXTTICK"}]
+    },
+    {
+      "id": "C-CUT-WITH-LISTENERS", "mustCatchOn": "2.5.0", "group": "stand", "source": "review of the 2.5.0 release", "module": "contracts", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "2.5.0: a CreateEntity that throws before its entity is announced (a listener of its component throws) while world listeners are subscribed leaves the entity unrecorded: its destroy is told to them, without an OnEntityCreated, before the next NextTick",
+      "example": "w.AddEventListener(l); pool<A>.AddListener(OnAdded -> throw); try { w.CreateEntity(new A()); } catch {} w.DestroyEntity(e); /* l: OnEntityDestroyed without OnEntityCreated */",
+      "note": "Found after the 2.5.0 release. 2.5.0 recorded the entity of a failed creation only when the creation began without world listeners; with world listeners the creation is a notification of its own, which its handler ended without a record. 2.5.1 records the entity in both cases (CreationUntold: the exception left the Add, no listener was told OnEntityCreated). Probe creation/cut-with-world-listeners; mutant mut-cut-unrecorded-251.",
+      "contract": [
+        {"versions": ">=2.5.0", "status": "defect", "basis": "world-events.md 2.5.0: An entity whose CreateEntity or CopyEntity throws before it is announced gets neither OnEntityCreated nor OnEntityDestroyed (until the next NextTick)"}
+      ],
+      "fixedIn": "2.5.1",
+      "match": [{"module": "contracts", "kind": "known", "key": "C-CUT-WITH-LISTENERS"}]
+    },
+    {
+      "id": "C-ROLLBACK-IN-PROGRESS", "mustCatchOn": "2.5.0", "group": "stand", "source": "review of the 2.5.0 release", "module": "contracts", "severity": "medium", "configs": ["rel", "dbg"],
+      "title": "2.5.0: a rollback (Clear, then WorldSerializer.Load) made by a listener lets the operations still running go on with the restored entities the snapshot gave the same handles: a creation sends a second OnEntityCreated, the world listeners left are told a change the restored entity does not have, a CopyEntity copies more components into the restored copy (also the value of an AutoCopy that made the rollback, or that destroyed the copy or cleared the world: then on the freed slot), a copy that fails destroys it",
+      "example": "pool<A>.AddListener(OnAdded -> { s.Save(w, ms); w.Clear(); s.Load(w, ms); w.AddEventListener(l); }); w.CreateEntity(new A()); /* l: OnEntityCreated of the restored entity */",
+      "note": "Found after the 2.5.0 release. The notifications in progress compared the generation they began with, which the snapshot brings back, a creation announced its entity if a handle of that slot and generation was alive, and CopyEntity checked only that the copy and the source were alive, and not at all after an AutoCopy (ComponentPool.CopyTo stored its value whatever the AutoCopy had done). 2.5.1: Clear and Load end every notification, creation and copy in progress (World.AbandonWorkInProgress: frames that match no entity and tell no one, the records of creations emptied, _clears raised). A question on 2.5.0, whose docs say only that Load fires no events; written in world-events.md of 2.5.1 (claim rollback/ends-work-in-progress, since 2.5.1). Probe rollback/ends-work-in-progress; mutants mut-rollback-keeps-notifications-251, mut-copy-after-rollback-251, mut-autocopy-after-rollback-251 and mut-creation-announced-after-rollback-251.",
+      "contract": [
+        {"versions": "2.5.0", "status": "question", "basis": "snapshots.md 2.5.0: Load fires no IWorldEventListener events (the operation in progress, not Load, tells them)"},
+        {"versions": ">=2.5.1", "status": "defect", "basis": "world-events.md 2.5.1: A Clear or a Load that a listener calls ends what is still running about the entities it removes"}
+      ],
+      "fixedIn": "2.5.1",
+      "match": [{"module": "contracts", "kind": "known", "key": "C-ROLLBACK-IN-PROGRESS"}]
+    },
+    {
       "id": "RV1", "mustCatchOn": "2.4.0", "group": "review-240", "source": "review of 2.4.0", "module": "contracts", "severity": "high", "configs": ["rel", "dbg"],
       "title": "A snapshot does not keep the generations of the slots without an entity: after WorldSerializer.Load a handle that was dead when the world was saved names the next entity created in its slot (IsAlive true for an entity destroyed before the save)",
       "example": "w.DestroyEntity(gone); s.Save(w, ms); s.Load(w2, ms); w2.CreateEntity(new CA()); w2.IsAlive(gone); /* true on 2.4.0 */",

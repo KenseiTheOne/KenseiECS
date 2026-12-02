@@ -1,0 +1,21 @@
+Mutant: mut-rollback-keeps-notifications-251
+Since: 2.5.1
+Version-note: rolls back a fix of 2.5.1; 2.5.0 has the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.5.0 (review of the 2.5.0 release)
+Configs: rel, dbg
+Expect: known C-ROLLBACK-IN-PROGRESS found
+Expect: defect rollback:ends-work-in-progress repro-verified
+Why: Clear and Load no longer end the notifications in progress: the world listeners left are told a change for the restored entity that the snapshot gave the same handle
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -340,8 +340,6 @@
+             var frames = _notify;
+             for (int f = 0; f < _notifyDepth; f++) {
+                 // No entity has generation 0: the frame matches no entity, and its change never holds.
+-                frames[f].Generation = 0;
+-                frames[f].Last = -1;
+             }
+             DropUnannounced();
+             _clears++;

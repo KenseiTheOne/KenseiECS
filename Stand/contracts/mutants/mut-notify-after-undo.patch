@@ -1,7 +1,8 @@
 Mutant: mut-notify-after-undo
 Kind: bug
 Since: 2.5.0
-Version-note: rolls back a fix of 2.5.0 (CHANGELOG [Unreleased]); 2.4.0 and older trees have the problem itself, without the code this patch changes
+Until: 2.5.0
+Version-note: rolls back a fix of 2.5.0 (CHANGELOG [Unreleased]); 2.4.0 and older trees have the problem itself, without the code this patch changes; mut-notify-after-undo-251 is the same mutant for 2.5.1
 Class: a rollback of a fix made after 2.4.0 (review of the core)
 Configs: rel, dbg
 Expect: known RV4 found

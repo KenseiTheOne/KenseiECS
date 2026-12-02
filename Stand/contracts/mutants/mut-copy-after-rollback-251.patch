@@ -1,0 +1,21 @@
+Mutant: mut-copy-after-rollback-251
+Since: 2.5.1
+Version-note: rolls back a fix of 2.5.1; 2.5.0 has the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.5.0 (review of the 2.5.0 release)
+Configs: rel, dbg
+Expect: known C-ROLLBACK-IN-PROGRESS found
+Expect: defect rollback:ends-work-in-progress repro-verified
+Why: a CopyEntity looks only at whether the copy and the source are alive after a listener or an AutoCopy ran: rolled back by the listener, it goes on copying the source's components into the restored copy
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -2152,7 +2152,7 @@
+ 
+         // The copy of a CopyEntity (clears: _clears when it began) can still take a component.
+         internal bool CopyTargetHolds(Entity copy, int clears) {
+-            return _clears == clears && IsAlive(copy);
++            return IsAlive(copy);
+         }
+ 
+         /// <summary>

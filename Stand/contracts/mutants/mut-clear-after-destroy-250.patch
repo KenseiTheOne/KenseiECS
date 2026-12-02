@@ -1,7 +1,8 @@
 Mutant: mut-clear-after-destroy-250
 Kind: bug
 Since: 2.5.0
-Version-note: World.Clear of 2.5.0 (it posts an unposted notification before it clears); mut-clear-after-destroy is the same mutant for 2.4.0 and older
+Until: 2.5.0
+Version-note: World.Clear of 2.5.0 (it posts an unposted notification before it clears); mut-clear-after-destroy is the same mutant for 2.4.0 and older, mut-clear-after-destroy-251 for 2.5.1
 Class: revert of a 2.2.1 fix (G2)
 Configs: rel, dbg
 Expect: known G2 found

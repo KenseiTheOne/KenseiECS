@@ -1,0 +1,44 @@
+Mutant: mut-notify-after-undo-251
+Since: 2.5.1
+Version-note: World of 2.5.1 (records of the creations in progress kept exact, Clear and Load end the work in progress); mut-notify-after-undo is the same mutant for 2.5.0
+Class: a rollback of a fix made after 2.4.0 (review of the core)
+Configs: rel, dbg
+Expect: known RV4 found
+Expect: defect undo:filter-listener-removes-on-enter repro-verified
+Expect: defect undo:world-listener-removes-on-added repro-verified
+Expect: defect undo:filter-listener-adds-back-on-leave repro-verified
+Why: a notification does not end once a listener undid its change: the listeners after it are told of a change that no longer holds (the filter and world dispatch loops of 2.4.0 did not stop either)
+
+diff --git a/KenseiECS/Core/Filter.cs b/KenseiECS/Core/Filter.cs
+--- a/KenseiECS/Core/Filter.cs
++++ b/KenseiECS/Core/Filter.cs
+@@ -787,7 +787,7 @@
+             var page = _sparsePages[entityIndex >> PageShift];
+             int pageSlot = entityIndex & PageMask;
+             for (int i = first; i < listeners.Length; i++) {
+-                if ((page[pageSlot] != -1) != entered) {
++                if (i < 0 && (page[pageSlot] != -1) != entered) {
+                     break;
+                 }
+                 var listener = listeners[i];
+@@ -870,7 +870,7 @@
+             try {
+                 for (int i = 0; i <= last; i++) {
+                     // No user code ran between the change and the first listener.
+-                    if (i != 0 && (page[pageSlot] != -1) != entered) {
++                    if (i < 0 && (page[pageSlot] != -1) != entered) {
+                         break;
+                     }
+                     var listener = listeners[i];
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -3567,7 +3567,7 @@
+                 }
+                 // The generation of the frame: 0 once a Clear or a snapshot restore ended the
+                 // notification (AbandonWorkInProgress), when a restored entity may have the handle.
+-                if ((i != 0 || !settled) && !ChangeHolds(slot, _notify[depth].Generation, key, kind)) {
++                if (i < 0 && !ChangeHolds(slot, _notify[depth].Generation, key, kind)) {
+                     return;
+                 }
+                 var listener = listeners[i];

@@ -191,13 +191,13 @@ namespace KenseiECS {
         // listeners are being told, or when two are unposted already), NotifyOpen and TakePending
         // through their callers (a change of the same slot and key), KeepNotifiedArray and
         // SuppressEvents (listeners, dispatch), FinishRemovalsOfNextSlot (the slot is handed to a new
-        // entity), Clear, ReleaseSlot after an interrupted destroy, which takes components off an
-        // entity without a notification, the handlers of an Add or Remove that an exception left
-        // (before TakePending, if its filter update threw: the notification it is nested in is still
-        // held), and NotifyEntityDestroyed for an entity that is not announced, which begins no
-        // notification of its own. (Normally none is unposted about such an entity being alive: its
-        // creation began none, and its components go through Remove. The record can name a later
-        // entity, though: see there.)
+        // entity), AbandonWorkInProgress (Clear, the restore of a snapshot), ReleaseSlot after an
+        // interrupted destroy, which takes components off an entity without a notification, the
+        // handlers of an Add or Remove that an exception left (before TakePending, if its filter update
+        // threw: the notification it is nested in is still held), and NotifyEntityDestroyed for an
+        // entity that is not announced, which begins no notification of its own. (None is unposted
+        // about such an entity being alive: its creation began none or was cut, and its components go
+        // through Remove.)
         private const int UnpostedPending = 1;
         private const int UnpostedHeld = 2;
 
@@ -213,21 +213,34 @@ namespace KenseiECS {
         private int _heldKey;
         private int _heldKind;
 
-        // The entity CreateEntity or CopyEntity is making without a world listener (none when it began):
-        // its OnEntityCreated has not been sent. The innermost one; Generation 0 (no entity has it): none.
-        // The ones it is nested in (a listener of a component of an entity being made creates another)
-        // are in _unannouncedOuter, which is allocated only when such a creation nests in another.
-        // Set and restored without a finally, which would cost the CreateEntity of every world (about 5%):
-        // an exception out of a CreateEntity or CopyEntity leaves its entity here, and that entity is
-        // never announced, so it is right that no OnEntityDestroyed is sent for it either. Such entries
-        // are dropped where no creation runs: NextTick and the end of the outermost SystemsRunner.Run.
-        // The restore of a snapshot empties them (DropUnannounced): it brings generations back, so
-        // that afterwards a new entity can get the handle of one recorded here.
-        // Kept only in a world with typed or filter listeners (CreateEntityObserved, CopyEntityObserved):
-        // without them no callback runs while an entity is made, and CreateEntity records nothing.
+        // The entities world listeners have not been told of (no OnEntityCreated) that a destroy can
+        // find: their destroy is told to no world listener either (NotifyEntityDestroyed). Two kinds:
+        // - In progress: the entity a CreateEntity or CopyEntity begun without world listeners is making
+        //   (CreateEntityObserved, CopyEntityObserved; one begun with world listeners is a notification of
+        //   its own, see CreateEntityNotifying). _unannounced is the innermost one, Generation 0 (no entity
+        //   has it) when there is none; the ones it is nested in (a listener of a component of an entity
+        //   being made creates another) are in _unannouncedOuter[0, _unannouncedDepth), allocated only
+        //   when such a creation nests in another. A creation saves the innermost entry and the depth
+        //   when it begins and puts them back when it ends, normally or through its handler (an exception
+        //   that a listener catches leaves nothing behind), so an entry is there exactly while its
+        //   creation runs: NextTick or SystemsRunner.Run called by a listener in the middle of creations
+        //   keeps them.
+        // - Cut: the entity of a creation an exception left before it was announced (CutCreation), alive
+        //   with what it got: it gets neither OnEntityCreated nor OnEntityDestroyed until the next NextTick
+        //   outside a runner or the end of the outermost SystemsRunner.Run (ForgetCut), and is an entity
+        //   like any other from then on. In _cut[0, _cutCount).
+        // Clear and the restore of a snapshot (AbandonWorkInProgress) empty every entry (DropUnannounced):
+        // the entities are gone, and a snapshot brings generations back, so that afterwards an entity
+        // world listeners are told about can have the handle of one recorded here. The depth is kept: a
+        // creation still running puts back the depth it began at when it ends, and the entries below it
+        // are read again. An emptied entry stays empty: when such a creation ends, its own entry (the
+        // innermost one then, the creations nested in it having put it back) is empty, so it announces
+        // nothing (its handle may name a restored entity now) and puts back no entry it saved.
         private Entity _unannounced;
         private Entity[] _unannouncedOuter;
         private int _unannouncedDepth;
+        private Entity[] _cut;
+        private int _cutCount;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void BeginUnannounced(Entity entity, Entity outer) {
@@ -237,36 +250,51 @@ namespace KenseiECS {
             _unannounced = entity;
         }
 
+        // Ends the creation BeginUnannounced began (outer, outerDepth: what it found then). True when its
+        // entry is still there, no Clear or snapshot restore having emptied it; the entry of the creation
+        // it is nested in then comes back.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void EndUnannounced(Entity outer, int outerDepth) {
-            // The entry of the creation this one is nested in comes back from where BeginUnannounced
-            // pushed it: empty if a snapshot was loaded since (DropUnannounced).
-            _unannounced = outer.Generation != 0 && _unannouncedOuter[outerDepth].Generation == 0 ? default : outer;
+        private bool EndUnannounced(Entity outer, int outerDepth) {
+            bool kept = _unannounced.Generation != 0;
+            _unannounced = kept ? outer : default;
             _unannouncedDepth = outerDepth;
+            return kept;
         }
 
-        // Where no CreateEntity or CopyEntity can be running: drops what an exception left (see above).
-        private void ForgetUnannounced() {
-            _unannounced = default;
-            _unannouncedDepth = 0;
+        // The creation of the entity was cut by an exception before world listeners were told of it.
+        // Entries of entities no longer alive are dropped on the way: the list holds no more entries
+        // than there are such entities alive.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void CutCreation(Entity entity) {
+            if (IsDestroyed || !IsAlive(entity)) {
+                return;
+            }
+            int count = 0;
+            for (int i = 0; i < _cutCount; i++) {
+                if (IsAlive(_cut[i])) {
+                    _cut[count++] = _cut[i];
+                }
+            }
+            if (_cut == null || count == _cut.Length) {
+                Array.Resize(ref _cut, Math.Max(4, count * 2));
+            }
+            _cut[count++] = entity;
+            _cutCount = count;
         }
 
-        // The restore of a snapshot (WorldSerializer.Load, into a world without entities): every entity
-        // recorded here is gone, the ones an exception left behind and the ones of creations that still
-        // run (a listener may clear and load the world in the middle of a CreateEntity). The snapshot
-        // brings generations back, and with them the handle of such an entity, for an entity that world
-        // listeners are told about. (Clear alone does not: it raises every generation.) The entries are
-        // emptied and the depth is kept: a creation that still runs restores the depth it began at when
-        // it ends, and the entries below that depth are read again, so the creations that follow must
-        // not be given them (ForgetUnannounced would). A creation that still runs puts back, when it
-        // ends, the entry it found when it began (the entity of the creation it is nested in), and
-        // EndUnannounced reads that entry where it was pushed: emptied here, it stays empty, so the
-        // handle the snapshot may give that entity's slot again names no creation in progress.
-        internal void DropUnannounced() {
+        // NextTick outside a runner and the end of the outermost SystemsRunner.Run: the entities of cut
+        // creations are announced entities from now on. The creations in progress keep their entries.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ForgetCut() {
+            _cutCount = 0;
+        }
+
+        private void DropUnannounced() {
             _unannounced = default;
             if (_unannouncedDepth != 0) {
                 Array.Clear(_unannouncedOuter, 0, _unannouncedDepth);
             }
+            _cutCount = 0;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -277,8 +305,7 @@ namespace KenseiECS {
             _unannouncedOuter[_unannouncedDepth++] = outer;
         }
 
-        // The entity of the slot is one CreateEntity or CopyEntity is still making without having
-        // announced it (see _unannounced).
+        // The entity of the slot is one world listeners have not been told of (see _unannounced).
         [MethodImpl(MethodImplOptions.NoInlining)]
         private bool Unannounced(int entityIndex) {
             int generation = _generations[entityIndex];
@@ -290,7 +317,35 @@ namespace KenseiECS {
                     return true;
                 }
             }
+            for (int i = 0; i < _cutCount; i++) {
+                if (_cut[i].Index == entityIndex && _cut[i].Generation == generation) {
+                    return true;
+                }
+            }
             return false;
+        }
+
+        // Clear and the restore of a snapshot (WorldSerializer.Load, into a world without entities): the
+        // entities that the operations still running are about are gone, and a snapshot may give their
+        // handles to restored entities, which world listeners are told nothing about. So nothing still
+        // running goes on with them: every notification in progress is over (no listener of it is told
+        // any more, and none is taken for the one a later notification is nested in), every creation in
+        // progress announces nothing (DropUnannounced), a DestroyEntity in progress stops (_clears), and so
+        // does a CopyEntity.
+        internal void AbandonWorkInProgress() {
+            // What is unposted is written to _notify first (see _unposted), and ended there.
+            if (_unposted != 0) {
+                PostUnposted();
+            }
+            var frames = _notify;
+            for (int f = 0; f < _notifyDepth; f++) {
+                // No entity has generation 0: the frame matches no entity, and its change never holds.
+                frames[f].Generation = 0;
+                frames[f].Last = -1;
+            }
+            DropUnannounced();
+            _clears++;
+            _releases++;
         }
 
         private const int LifecycleKey = -1;
@@ -299,8 +354,8 @@ namespace KenseiECS {
         private const int NotifyCreated = 2;
         private const int NotifyDestroyed = 3;
 
-        // Incremented by Clear: a DestroyEntity that a listener interrupted with Clear stops (the
-        // slot is no longer the dying entity's).
+        // Incremented by Clear and by the restore of a snapshot (AbandonWorkInProgress): a DestroyEntity
+        // or CopyEntity that a listener interrupted with either stops (the slot is no longer the entity's).
         private int _clears;
 
         // --- Deferred listener removals (WorldListenerExtensions.UnsubscribeLater) ---
@@ -310,12 +365,15 @@ namespace KenseiECS {
         private readonly List<IPendingUnsubscribes> _pendingUnsubscribes = new();
         private bool _hasPendingUnsubscribes;
 
-        // Incremented whenever a slot is released (DestroyEntity) and by Clear: CopyEntity checks
-        // the handles of the copy and the source only after it changed.
+        // Incremented whenever a slot is released (DestroyEntity), by Clear and by the restore of a
+        // snapshot (AbandonWorkInProgress): CopyEntity checks the copy and the source only after it changed.
         private int _releases;
 
         // Snapshot load: unchanged while no entity was destroyed and the world was not cleared.
         internal int Releases => _releases;
+
+        // ComponentPool.CopyTo around an AutoCopy (see CopyTargetHolds).
+        internal int Clears => _clears;
 
         // --- Tick counter ---
         private int _tick;
@@ -509,7 +567,7 @@ namespace KenseiECS {
         public void NextTick() {
             _tick++;
             if (_runDepth == 0) {
-                ForgetUnannounced();
+                ForgetCut();
                 ApplyPendingUnsubscribes();
 #if KENSEI_DEBUG
                 ReleaseIterationGuards(true);
@@ -525,7 +583,7 @@ namespace KenseiECS {
 
         internal void ExitRun() {
             if (--_runDepth == 0) {
-                ForgetUnannounced();
+                ForgetCut();
                 ApplyPendingUnsubscribes();
 #if KENSEI_DEBUG
                 ReleaseIterationGuards(true);
@@ -537,7 +595,7 @@ namespace KenseiECS {
         // the queue is applied must not replace that exception, so its own is dropped here.
         internal void ExitRunAfterFailure() {
             if (--_runDepth == 0) {
-                ForgetUnannounced();
+                ForgetCut();
                 try {
                     ApplyPendingUnsubscribes();
                 } catch {
@@ -788,17 +846,18 @@ namespace KenseiECS {
         /// All entities destroyed, all pools and filters emptied.
         /// Pools, filters, and their registrations are preserved —
         /// only data is cleared. No reallocation needed on next use.
-        /// Does not fire world events.
+        /// Does not fire world events. Called by a listener, it ends what is still running about the
+        /// entities it removes: a CreateEntity or CopyEntity in progress announces nothing and copies
+        /// nothing more, a DestroyEntity stops, and the world listeners not told yet of a change in
+        /// progress are not told of it (<see cref="WorldSerializer.Load"/> does the same).
         /// </summary>
         /// <exception cref="ObjectDisposedException"> When the world was destroyed. </exception>
         public void Clear() {
             if (IsDestroyed) {
                 throw new ObjectDisposedException(nameof(World), "World.Clear after World.Destroy: a destroyed world has nothing to clear");
             }
-            // Clear tells no listener: the change of an unposted notification no longer holds.
-            if (_unposted != 0) {
-                PostUnposted();
-            }
+            // Clear tells no listener: nothing still running tells them more of the entities it removes.
+            AbandonWorkInProgress();
             // Increment generations for ALL used slots to invalidate stale handles.
             // Both alive and dead slots need incrementing — a dead slot's stale reference
             // could otherwise collide with a new entity created after Clear().
@@ -820,8 +879,6 @@ namespace KenseiECS {
             _aliveCount = 0;
             _keptSlots?.Clear();
             _tick = 0;
-            _clears++;
-            _releases++;
 #if KENSEI_DEBUG
             _names.Clear();
 #endif
@@ -1512,8 +1569,8 @@ namespace KenseiECS {
             // world listeners: the Add runs no callback, so nothing can destroy the entity or
             // subscribe a listener before it returns, and there is no one to send OnEntityCreated to.
             // No handler here (it costs 4% of this call on Mono): if the Add throws, which without
-            // callbacks only storage that cannot grow makes it do, the entity is not kept as
-            // unannounced the way CreateEntityObserved leaves it.
+            // callbacks only storage that cannot grow makes it do, the entity is not recorded as cut
+            // (CutCreation) the way CreateEntityObserved records it.
             Add(entity, component);
             return entity;
         }
@@ -1526,10 +1583,20 @@ namespace KenseiECS {
             var outer = _unannounced;
             int outerDepth = _unannouncedDepth;
             BeginUnannounced(entity, outer);
-            Add(entity, component);
-            EndUnannounced(outer, outerDepth);
-            // A listener of the component may have subscribed the first world listener.
-            DispatchEntityCreated(entity);
+            try {
+                Add(entity, component);
+            } catch {
+                // Never announced: it stays so until the next NextTick (see _unannounced).
+                if (EndUnannounced(outer, outerDepth)) {
+                    CutCreation(entity);
+                }
+                throw;
+            }
+            // A listener of the component may have subscribed the first world listener. A Clear or a
+            // snapshot restored since ended the creation: nothing is announced.
+            if (EndUnannounced(outer, outerDepth)) {
+                DispatchEntityCreated(entity);
+            }
             return entity;
         }
 
@@ -1581,11 +1648,30 @@ namespace KenseiECS {
                 Add(entity, component);
                 FinishCreated(entity, depth);
             } catch {
+                // An exception out of the Add leaves the entity never announced, until the next NextTick
+                // (see _unannounced).
+                if (CreationUntold(depth)) {
+                    CutCreation(entity);
+                }
                 EndNotify(depth);
                 throw;
             }
             EndNotify(depth);
             return entity;
+        }
+
+        // In the handler of CreateEntityNotifying, for its creation (notification `depth`): no world
+        // listener was told OnEntityCreated (the exception left the Add), and no Clear or snapshot
+        // restore ended the creation (AbandonWorkInProgress). The notifications begun inside it have
+        // ended (their callers end them in handlers too), so what is still unposted is the creation:
+        // held while the component is added, pending once its listeners are told.
+        private bool CreationUntold(int depth) {
+            int unposted = _unposted;
+            if (unposted != 0) {
+                return unposted == UnpostedHeld;
+            }
+            ref var frame = ref _notify[depth];
+            return frame.Generation != 0 && frame.Told < 0;
         }
 
         // OnEntityCreated of an entity whose creation is notification `depth` (-1: none was begun,
@@ -1934,6 +2020,7 @@ namespace KenseiECS {
             if ((_listening | _autoCopyPools) != 0) {
                 return CopyEntityObserved(source, copy);
             }
+            int clears = _clears;
             // No typed or filter listener and no AutoCopy in this world, and nothing is dispatched to
             // world listeners: the copy runs no user code, so nothing can destroy an entity or
             // subscribe a listener before it is done, and there is no one to send OnEntityCreated to
@@ -1941,10 +2028,13 @@ namespace KenseiECS {
             // before the copy had a handler. If a component cannot be stored (storage that cannot
             // grow), the copy is left as CopyEntityObserved leaves it: not announced, destroyed.
             try {
-                CopyEachComponent(source, copy);
+                CopyEachComponent(source, copy, clears);
             } catch {
-                BeginUnannounced(copy, _unannounced);
-                DestroyFailedCopy(copy);
+                var outer = _unannounced;
+                int outerDepth = _unannouncedDepth;
+                BeginUnannounced(copy, outer);
+                DestroyFailedCopy(copy, clears);
+                EndUnannounced(outer, outerDepth);
                 throw;
             }
             return copy;
@@ -1954,18 +2044,23 @@ namespace KenseiECS {
         // one of them may run while the components are copied.
         [MethodImpl(MethodImplOptions.NoInlining)]
         private Entity CopyEntityObserved(Entity source, Entity copy) {
+            int clears = _clears;
             var outer = _unannounced;
             int outerDepth = _unannouncedDepth;
             BeginUnannounced(copy, outer);
             try {
-                CopyEachComponent(source, copy);
+                CopyEachComponent(source, copy, clears);
             } catch {
-                DestroyFailedCopy(copy);
+                // Destroyed while it is still unannounced: world listeners hear nothing of it.
+                DestroyFailedCopy(copy, clears);
+                EndUnannounced(outer, outerDepth);
                 throw;
             }
-            EndUnannounced(outer, outerDepth);
-            // A listener of a copied component may have subscribed the first world listener.
-            DispatchEntityCreated(copy);
+            // A listener of a copied component may have subscribed the first world listener. A Clear or
+            // a snapshot restored since ended the copy: nothing is announced.
+            if (EndUnannounced(outer, outerDepth)) {
+                DispatchEntityCreated(copy);
+            }
             return copy;
         }
 
@@ -1973,14 +2068,15 @@ namespace KenseiECS {
         [MethodImpl(MethodImplOptions.NoInlining)]
         private Entity CopyEntityNotifying(Entity source) {
             var copy = CreateEntityInternal();
+            int clears = _clears;
             int depth = BeginHeld(copy.Index, copy.Generation, LifecycleKey, NotifyCreated);
             try {
                 // When AutoCopy or a listener throws, the copy is destroyed before the exception
                 // leaves, inside its own creation: it is never announced to world listeners.
                 try {
-                    CopyEachComponent(source, copy);
+                    CopyEachComponent(source, copy, clears);
                 } catch {
-                    DestroyFailedCopy(copy);
+                    DestroyFailedCopy(copy, clears);
                     throw;
                 }
                 FinishCreated(copy, depth);
@@ -1996,10 +2092,11 @@ namespace KenseiECS {
         // leaves (the handlers around CopyEachComponent): the caller never gets its handle, so a copy
         // left with some components, or none, would be an entity nothing can reach (with none, one
         // that no filter sees and nothing destroys). Destroyed inside its own creation, it is never
-        // announced to world listeners.
+        // announced to world listeners. Not after a Clear or a snapshot restore (clears: _clears when the
+        // copy began): the handle may name a restored entity then.
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void DestroyFailedCopy(Entity copy) {
-            if (!IsAlive(copy)) {
+        private void DestroyFailedCopy(Entity copy, int clears) {
+            if (_clears != clears || !IsAlive(copy)) {
                 return;
             }
             try {
@@ -2009,9 +2106,11 @@ namespace KenseiECS {
             }
         }
 
-        // The components of CopyEntity, until a listener destroys the copy or the source.
+        // The components of CopyEntity, until a listener destroys the copy or the source, clears the world
+        // or restores a snapshot (clears: _clears when the copy began; after a restore both handles may
+        // name restored entities).
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void CopyEachComponent(Entity source, Entity copy) {
+        private void CopyEachComponent(Entity source, Entity copy, int clears) {
             int srcIdx = source.Index;
             int dstIdx = copy.Index;
 
@@ -2030,7 +2129,7 @@ namespace KenseiECS {
                     // A listener of a copied component destroyed an entity: if it was the copy or the
                     // source (by handle: an entity it created may have taken the freed slot), stop.
                     if (_releases != releases) {
-                        if (!IsAlive(copy) || !IsAlive(source)) {
+                        if (!CopyGoesOn(source, copy, clears)) {
                             return;
                         }
                         releases = _releases;
@@ -2042,6 +2141,18 @@ namespace KenseiECS {
                 masks = _componentMasks;
                 words = _maskWordCount;
             }
+        }
+
+        // A CopyEntity (clears: _clears when it began) goes on after user code ran: no Clear or snapshot
+        // restore since, and the copy and the source alive (by handle: an entity a listener created may
+        // have taken a freed slot).
+        internal bool CopyGoesOn(Entity source, Entity copy, int clears) {
+            return CopyTargetHolds(copy, clears) && IsAlive(source);
+        }
+
+        // The copy of a CopyEntity (clears: _clears when it began) can still take a component.
+        internal bool CopyTargetHolds(Entity copy, int clears) {
+            return _clears == clears && IsAlive(copy);
         }
 
         /// <summary>
@@ -3053,17 +3164,12 @@ namespace KenseiECS {
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void NotifyEntityDestroyed(int entityIndex) {
-            if (_unannounced.Generation != 0 && Unannounced(entityIndex)) {
-                // Destroyed while CreateEntity or CopyEntity made it, with no world listener when it began:
-                // a listener subscribed since never heard of the entity (no OnEntityCreated follows), so it
-                // is not told of its destroy either.
-                // No notification of the destroy begins, so none finds an unposted one of the entity.
-                // The entry may name another entity than the one it was recorded for: one created
-                // since, with world listeners, to which a snapshot loaded in between gave the same slot
-                // and generation. A load empties the entries (DropUnannounced), but not the one a
-                // NextTick outside a runner, called by a listener inside nested creations, put out of
-                // its reach (ForgetUnannounced) before the load. Its creation, if held, is posted and
-                // sees that the entity is gone.
+            if ((_unannounced.Generation | _cutCount) != 0 && Unannounced(entityIndex)) {
+                // Destroyed while CreateEntity or CopyEntity made it, with no world listener when it began,
+                // or after an exception cut its creation: a listener subscribed since never heard of the
+                // entity (no OnEntityCreated follows), so it is not told of its destroy either.
+                // No notification of the destroy begins: what is unposted is posted, as for any change
+                // that begins none (see _unposted).
                 if (_unposted != 0) {
                     PostUnposted();
                 }
@@ -3285,7 +3391,7 @@ namespace KenseiECS {
                     // Re-read after every callback: a nested notification may grow the array, a listener
                     // may create the entity that takes the slot (its CreateEntity finishes this first).
                     frames = _notify;
-                    if (f >= _notifyDepth || _generations[slot] != generation) {
+                    if (f >= _notifyDepth || frames[f].Generation != generation || _generations[slot] != generation) {
                         break;
                     }
                     int i = frames[f].Told + 1;
@@ -3459,7 +3565,9 @@ namespace KenseiECS {
                 if (kind == NotifyRemoved && i <= _notify[depth].Told) {
                     continue;
                 }
-                if ((i != 0 || !settled) && !ChangeHolds(slot, generation, key, kind)) {
+                // The generation of the frame: 0 once a Clear or a snapshot restore ended the
+                // notification (AbandonWorkInProgress), when a restored entity may have the handle.
+                if ((i != 0 || !settled) && !ChangeHolds(slot, _notify[depth].Generation, key, kind)) {
                     return;
                 }
                 var listener = listeners[i];

@@ -86,6 +86,14 @@ Python 3.9+ for `--selftest`. Nothing outside the repository is referenced.
    made inside a `CreateEntity` (after a `NextTick` there) brought back (`rollback/destroyed-while-created`: no `OnEntityCreated`); an
    entity that was announced and has the handle of one whose `CreateEntity` threw, or still runs further out, when a rollback
    brought it back (`rollback/announced-entity-destroyed`, catalog C-ROLLBACK-DESTROY: its `OnEntityDestroyed` is sent).
+   The findings on the 2.5.0 release, in the same file (`CreationsInProgress`): the same rollback after a `NextTick` that a
+   listener of a nested creation calls (`rollback/next-tick-inside-creations`, catalog C-CREATION-NEXTTICK: the announced
+   entity's `OnEntityDestroyed` is sent); a `NextTick` or a `SystemsRunner.Run` inside a creation, then a world listener
+   subscribed and the entity destroyed (`creation/next-tick-keeps-unannounced`: no `OnEntityDestroyed`); a `CreateEntity` that
+   throws while world listeners are subscribed (`creation/cut-with-world-listeners`, catalog C-CUT-WITH-LISTENERS: no event
+   before the next `NextTick`, its `OnEntityDestroyed` after it); a rollback inside a creation, a copy, a world listener's
+   `OnComponentAdded` and an `AutoCopy` (`rollback/ends-work-in-progress`, since 2.5.1, catalog C-ROLLBACK-IN-PROGRESS: no second
+   `OnEntityCreated`, no component copied after it, no listener told after it).
 7. **Repros.** Every defect and question gets a C# class (`repro/`, `repro/questions/`).
    `Stand.Contracts.Repro` compiles them against the same tree and define, runs them and compares
    their output with what the stand saw (`repro-check.json`).

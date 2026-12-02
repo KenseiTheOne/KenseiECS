@@ -1,0 +1,22 @@
+Mutant: mut-cut-unrecorded-251
+Since: 2.5.1
+Version-note: rolls back a fix of 2.5.1; 2.5.0 has the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.5.0 (review of the 2.5.0 release)
+Configs: rel, dbg
+Expect: known C-CUT-WITH-LISTENERS found
+Expect: defect creation:cut-with-world-listeners repro-verified
+Why: a CreateEntity begun with world listeners whose Add throws does not record its entity as cut (as in 2.5.0): its destroy is told to the world listeners before the next NextTick, without an OnEntityCreated
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -1650,9 +1650,6 @@
+             } catch {
+                 // An exception out of the Add leaves the entity never announced, until the next NextTick
+                 // (see _unannounced).
+-                if (CreationUntold(depth)) {
+-                    CutCreation(entity);
+-                }
+                 EndNotify(depth);
+                 throw;
+             }

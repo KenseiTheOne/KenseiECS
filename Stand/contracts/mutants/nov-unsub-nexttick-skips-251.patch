@@ -1,0 +1,19 @@
+Mutant: nov-unsub-nexttick-skips-251
+Since: 2.5.1
+Version-note: World of 2.5.1 (records of the creations in progress kept exact, Clear and Load end the work in progress); nov-unsub-nexttick-skips-250 is the same mutant for 2.5.0
+Class: same class, new place (2.3.0: World.UnsubscribeLater)
+Configs: rel, dbg
+Expect: defect unsub-later:outside-run-next-tick repro-verified
+Why: World.NextTick no longer applies the removals queued outside a Run: a world driven without a runner never applies them
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -568,7 +568,6 @@
+             _tick++;
+             if (_runDepth == 0) {
+                 ForgetCut();
+-                ApplyPendingUnsubscribes();
+ #if KENSEI_DEBUG
+                 ReleaseIterationGuards(true);
+ #endif

@@ -287,7 +287,12 @@ namespace KenseiECS {
             writer.Flush();
         }
 
-        /// <summary> Restore a snapshot into an empty world. Throws if the world has entities or the stream is not a snapshot. </summary>
+        /// <summary>
+        /// Restore a snapshot into an empty world. Throws if the world has entities or the stream is not a snapshot.
+        /// Called by a listener (a rollback inside a callback), it ends what is still running about the entities
+        /// that are gone, as <see cref="World.Clear"/> does: the restored entities, whose handles may be the same,
+        /// get no event of it.
+        /// </summary>
         public void Load(World world, Stream stream) {
             if (world.EntityCount != 0) {
                 throw new InvalidOperationException(
@@ -324,9 +329,10 @@ namespace KenseiECS {
             var restored = TakeRestoredGenerations();
             world.SuppressEvents(true);
             try {
-                // The world has no entity, and the restored generations may give a new entity the
-                // handle of one a failed CreateEntity left recorded as never announced.
-                world.DropUnannounced();
+                // The world has no entity, and the restored generations may give an entity the handle of
+                // one that an operation still running (a listener loads the snapshot) is about, or that a
+                // failed CreateEntity left recorded as never announced: those operations stop there.
+                world.AbandonWorkInProgress();
                 Array.Clear(restored, 0, restored.Length);
                 const int pair = 2 * sizeof(int);
                 int entitiesLeft = aliveCount;

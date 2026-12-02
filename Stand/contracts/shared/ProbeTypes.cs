@@ -10,6 +10,12 @@ namespace Stand.Contracts.Probe {
     public struct CB : IComponent { public int V; }
     public struct CC : IComponent { public int V; }
     public struct CD : IComponent { public int V; }
+    // A component whose AutoCopy runs what a probe gives it (rollback/ends-work-in-progress of DiagnosticsReview240).
+    public struct CAutoCopy : IComponent, IAutoCopy<CAutoCopy> {
+        public int V;
+        public static Action OnCopy;
+        public void AutoCopy(ref CAutoCopy component) { OnCopy?.Invoke(); }
+    }
     public struct CE : IComponent { public int V; }
     public struct CF : IComponent { public int V; }
 

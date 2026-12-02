@@ -1,7 +1,8 @@
 Mutant: mut-unannounced-destroy-no-post
 Kind: bug
 Since: 2.5.0
-Version-note: rolls back a fix of the 2.5.0 work itself (the notifications the world keeps out of its bookkeeping are new in 2.5.0); 2.4.0 and older trees have no such code
+Until: 2.5.0
+Version-note: rolls back a fix of the 2.5.0 work itself (the notifications the world keeps out of its bookkeeping are new in 2.5.0); 2.4.0 and older trees have no such code. 2.5.1 keeps the records exact (a creation keeps its record while it runs, a rollback empties them), so no record names an entity a held creation is about: the post that 2.5.1 keeps there only follows the general rule of the unposted notifications, and no probe can reach a difference without it
 Class: a rollback of a fix made after 2.4.0 (review of the listener dispatch of 2.5.0)
 Configs: rel, dbg
 Expect: defect rollback:destroyed-while-created repro-verified

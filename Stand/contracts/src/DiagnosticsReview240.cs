@@ -32,6 +32,7 @@ namespace Stand.Contracts {
             Playback(d.Review240);
             Cleanup(d.Review240);
             Rollback(d.Review240);
+            CreationsInProgress(d.Review240);
         }
 
         private static Exception Unwrap(Exception e) => e is TargetInvocationException t && t.InnerException != null ? t.InnerException : e;
@@ -653,6 +654,244 @@ namespace Stand.Contracts {
                     bool destroyedInsideCreation = created >= 0 && world2.Log.LastIndexOf("destroyed") > created;
                     return "sameHandle=" + B(again == failed && again2 == outer) + " | destroyedAfterRollback=" + B(destroyedAfterRollback)
                         + " | destroyedInsideCreation=" + B(destroyedInsideCreation);
+                });
+        }
+
+        // =====================================================================
+        // 2.5.1: the entities still being created, and what a rollback ends
+        // =====================================================================
+
+        private static void CreationsInProgress(List<ContractProbe> list) {
+            // The rollback probe of 2.5.0 with a NextTick (outside a runner) before the rollback, called by a
+            // listener of the creation nested in the outer one: 2.5.0 forgot the records of both creations there,
+            // and the outer one's came back when the inner one returned, so the announced entity the snapshot
+            // gave its handle had its destroy told to no one.
+            Add(list, "rollback/next-tick-inside-creations", "rollback",
+                "an entity that world listeners were told of (OnEntityCreated) gets its OnEntityDestroyed, also when a NextTick outside a runner, called by a listener inside nested creations, came before the rollback (Clear, Load) that gave it the handle of the outer creation's entity",
+                "sameHandle=True | created=True | destroyedAfterCreated=True",
+                "var w = new World();\nvar s = new WorldSerializer();\nvar first = w.CreateEntity(new CA { V = 1 });\n"
+                + "var ms = new MemoryStream();\ns.Save(w, ms);\nw.DestroyEntity(first);\n"
+                + "var world = new HookWorldListener();\nEntity again = default;\n"
+                + "w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => {\n"
+                + "    int v = w.Pool<CA>().Get(i).V;\n"
+                + "    if (v == 2) {\n        w.CreateEntity(new CA { V = 3 });\n        w.AddEventListener(world);\n"
+                + "        w.DestroyEntity(w.GetEntity(first.Index));\n        again = w.CreateEntity(new CA { V = 4 });\n        w.DestroyEntity(again);\n"
+                + "    } else if (v == 3) {\n        w.NextTick();\n        w.Clear();\n        ms.Position = 0;\n        s.Load(w, ms);\n    }\n} });\n"
+                + "var outer = w.CreateEntity(new CA { V = 2 });\n"
+                + "int created = world.Log.IndexOf(\"created\");\n"
+                + "return \"sameHandle=\" + (again == outer) + \" | created=\" + (created >= 0) + \" | destroyedAfterCreated=\" + (created >= 0 && world.Log.LastIndexOf(\"destroyed\") > created);\n",
+                () => {
+                    var w = new World();
+                    var s = new WorldSerializer();
+                    var first = w.CreateEntity(new CA { V = 1 });
+                    var ms = new MemoryStream();
+                    s.Save(w, ms);
+                    w.DestroyEntity(first);
+                    var world = new HookWorldListener();
+                    Entity again = default;
+                    w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => {
+                        int v = w.Pool<CA>().Get(i).V;
+                        if (v == 2) {
+                            w.CreateEntity(new CA { V = 3 });
+                            w.AddEventListener(world);
+                            w.DestroyEntity(w.GetEntity(first.Index));
+                            again = w.CreateEntity(new CA { V = 4 });
+                            w.DestroyEntity(again);
+                        } else if (v == 3) {
+                            w.NextTick();
+                            w.Clear();
+                            ms.Position = 0;
+                            s.Load(w, ms);
+                        }
+                    } });
+                    var outer = w.CreateEntity(new CA { V = 2 });
+                    int created = world.Log.IndexOf("created");
+                    return "sameHandle=" + B(again == outer) + " | created=" + B(created >= 0)
+                        + " | destroyedAfterCreated=" + B(created >= 0 && world.Log.LastIndexOf("destroyed") > created);
+                });
+
+            // A NextTick outside a runner, or a SystemsRunner.Run, called by a listener of the component of an
+            // entity being created (no world listener when the creation began): the creation is still in
+            // progress. A world listener subscribed afterwards is not told the destroy of that entity.
+            Add(list, "creation/next-tick-keeps-unannounced", "creation",
+                "an entity that a listener of its component destroys while CreateEntity builds it gets no OnEntityDestroyed, also from a world listener subscribed after a NextTick outside a runner or a SystemsRunner.Run that a listener called inside the creation",
+                "destroyedAfterNextTick=False | destroyedAfterRun=False",
+                "var w = new World();\nvar l = new HookWorldListener();\n"
+                + "w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => { w.NextTick(); w.AddEventListener(l); w.DestroyEntity(w.GetEntity(i)); } });\n"
+                + "w.CreateEntity(new CA { V = 1 });\n"
+                + "var w2 = new World();\nvar r = new SystemsRunner(w2);\nr.Add(new HookSystem());\nr.Init();\nvar l2 = new HookWorldListener();\n"
+                + "w2.Pool<CA>().AddListener(new HookListener<CA> { Added = i => { r.Run(); w2.AddEventListener(l2); w2.DestroyEntity(w2.GetEntity(i)); } });\n"
+                + "w2.CreateEntity(new CA { V = 1 });\n"
+                + "return \"destroyedAfterNextTick=\" + l.Log.Contains(\"destroyed\") + \" | destroyedAfterRun=\" + l2.Log.Contains(\"destroyed\");\n",
+                () => {
+                    var w = new World();
+                    var l = new HookWorldListener();
+                    w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => {
+                        w.NextTick();
+                        w.AddEventListener(l);
+                        w.DestroyEntity(w.GetEntity(i));
+                    } });
+                    w.CreateEntity(new CA { V = 1 });
+                    var w2 = new World();
+                    var r = new SystemsRunner(w2);
+                    r.Add(new HookSystem());
+                    r.Init();
+                    var l2 = new HookWorldListener();
+                    w2.Pool<CA>().AddListener(new HookListener<CA> { Added = i => {
+                        r.Run();
+                        w2.AddEventListener(l2);
+                        w2.DestroyEntity(w2.GetEntity(i));
+                    } });
+                    w2.CreateEntity(new CA { V = 1 });
+                    return "destroyedAfterNextTick=" + B(l.Log.Contains("destroyed")) + " | destroyedAfterRun=" + B(l2.Log.Contains("destroyed"));
+                });
+
+            // A CreateEntity that a typed listener makes throw while a world listener is subscribed: the entity
+            // stays, never announced. Its destroy is not told before the next NextTick, and is told after it.
+            Add(list, "creation/cut-with-world-listeners", "creation",
+                "an entity whose CreateEntity throws before it is announced gets neither OnEntityCreated nor OnEntityDestroyed until the next NextTick, also when world listeners were subscribed when the creation began",
+                "alive=True | toldBeforeNextTick=False | destroyedAfterNextTick=True",
+                "var w = new World();\nvar l = new HookWorldListener();\nw.AddEventListener(l);\nint slot = -1;\nbool armed = true;\n"
+                + "w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => { slot = i; if (armed) { armed = false; throw new InvalidOperationException(\"thrown by OnAdded\"); } } });\n"
+                + "try { w.CreateEntity(new CA { V = 1 }); } catch (InvalidOperationException) { }\n"
+                + "bool alive = w.IsAlive(w.GetEntity(slot));\nw.DestroyEntity(w.GetEntity(slot));\n"
+                + "bool toldBefore = l.Log.Contains(\"created\") || l.Log.Contains(\"destroyed\");\n"
+                + "armed = true;\ntry { w.CreateEntity(new CA { V = 2 }); } catch (InvalidOperationException) { }\n"
+                + "w.NextTick();\nl.Log.Clear();\nw.DestroyEntity(w.GetEntity(slot));\n"
+                + "return \"alive=\" + alive + \" | toldBeforeNextTick=\" + toldBefore + \" | destroyedAfterNextTick=\" + l.Log.Contains(\"destroyed\");\n",
+                () => {
+                    var w = new World();
+                    var l = new HookWorldListener();
+                    w.AddEventListener(l);
+                    int slot = -1;
+                    bool armed = true;
+                    w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => {
+                        slot = i;
+                        if (armed) {
+                            armed = false;
+                            throw new InvalidOperationException("thrown by OnAdded");
+                        }
+                    } });
+                    try {
+                        w.CreateEntity(new CA { V = 1 });
+                    } catch (InvalidOperationException) {
+                    }
+                    bool alive = w.IsAlive(w.GetEntity(slot));
+                    w.DestroyEntity(w.GetEntity(slot));
+                    bool toldBefore = l.Log.Contains("created") || l.Log.Contains("destroyed");
+                    armed = true;
+                    try {
+                        w.CreateEntity(new CA { V = 2 });
+                    } catch (InvalidOperationException) {
+                    }
+                    w.NextTick();
+                    l.Log.Clear();
+                    w.DestroyEntity(w.GetEntity(slot));
+                    return "alive=" + B(alive) + " | toldBeforeNextTick=" + B(toldBefore) + " | destroyedAfterNextTick=" + B(l.Log.Contains("destroyed"));
+                });
+
+            // A listener rolls the world back (Save, Clear, Load) in the middle of an operation, and the snapshot
+            // gives the handles back: a CreateEntity made without world listeners (a world listener is
+            // subscribed after the rollback), a CopyEntity of an entity with two components (rolled back when the
+            // first one is copied), and an Add whose OnComponentAdded the first of two world listeners rolls
+            // back, and a CopyEntity whose AutoCopy rolls back. Nothing more of them reaches the restored entities.
+            Add(list, "rollback/ends-work-in-progress", "rollback",
+                "a Clear or a Load that a listener (or an AutoCopy) calls ends what is still running about the entities it removes: a CreateEntity or CopyEntity in progress announces nothing and copies nothing more, and the world listeners not told yet of a change in progress are not told of it",
+                "createdAgain=False | copiedAfter=False | toldAfter=False | autoCopiedAfter=False",
+                "var w = new World();\nvar s = new WorldSerializer();\nvar l = new HookWorldListener();\nbool armed = true;\n"
+                + "w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => { if (armed) { armed = false; var ms = new MemoryStream(); s.Save(w, ms); w.Clear(); ms.Position = 0; s.Load(w, ms); w.AddEventListener(l); } } });\n"
+                + "w.CreateEntity(new CA { V = 1 });\nbool createdAgain = l.Log.Contains(\"created\");\n"
+                + "var w2 = new World();\nvar s2 = new WorldSerializer();\nvar src = w2.CreateEntity(new CA { V = 1 });\nw2.Add(src, new CB { V = 2 });\nbool armed2 = true;\n"
+                + "int atSave = -1;\n"
+                + "w2.Pool<CA>().AddListener(new HookListener<CA> { Added = i => { if (armed2 && i != src.Index) { armed2 = false; atSave = w2.GetComponentCount(w2.GetEntity(i)); var ms = new MemoryStream(); s2.Save(w2, ms); w2.Clear(); ms.Position = 0; s2.Load(w2, ms); } } });\n"
+                + "var copy = w2.CopyEntity(src);\nbool copiedAfter = w2.IsAlive(copy) && w2.GetComponentCount(copy) != atSave;\n"
+                + "var w3 = new World();\nvar s3 = new WorldSerializer();\nvar first = new HookWorldListener();\nvar second = new HookWorldListener();\nbool armed3 = true;\n"
+                + "first.Added = (i, t) => { if (armed3) { armed3 = false; var ms = new MemoryStream(); s3.Save(w3, ms); w3.Clear(); ms.Position = 0; s3.Load(w3, ms); } };\n"
+                + "w3.AddEventListener(first);\nw3.AddEventListener(second);\nw3.CreateEntity(new CA { V = 1 });\n"
+                + "bool toldAfter = second.Log.Count > 0;\n"
+                + "var w4 = new World();\nvar s4 = new WorldSerializer();\nvar src4 = w4.CreateEntity(new CA { V = 1 });\nw4.Add(src4, new CAutoCopy { V = 2 });\n"
+                + "CAutoCopy.OnCopy = () => { CAutoCopy.OnCopy = null; var ms = new MemoryStream(); s4.Save(w4, ms); w4.Clear(); ms.Position = 0; s4.Load(w4, ms); };\n"
+                + "var copy4 = w4.CopyEntity(src4);\nCAutoCopy.OnCopy = null;\nbool autoCopiedAfter = w4.IsAlive(copy4) && w4.Has<CAutoCopy>(copy4);\n"
+                + "return \"createdAgain=\" + createdAgain + \" | copiedAfter=\" + copiedAfter + \" | toldAfter=\" + toldAfter + \" | autoCopiedAfter=\" + autoCopiedAfter;\n",
+                () => {
+                    var w = new World();
+                    var s = new WorldSerializer();
+                    var l = new HookWorldListener();
+                    bool armed = true;
+                    w.Pool<CA>().AddListener(new HookListener<CA> { Added = i => {
+                        if (armed) {
+                            armed = false;
+                            var ms = new MemoryStream();
+                            s.Save(w, ms);
+                            w.Clear();
+                            ms.Position = 0;
+                            s.Load(w, ms);
+                            w.AddEventListener(l);
+                        }
+                    } });
+                    w.CreateEntity(new CA { V = 1 });
+                    bool createdAgain = l.Log.Contains("created");
+
+                    var w2 = new World();
+                    var s2 = new WorldSerializer();
+                    var src = w2.CreateEntity(new CA { V = 1 });
+                    w2.Add(src, new CB { V = 2 });
+                    bool armed2 = true;
+                    int atSave = -1;
+                    w2.Pool<CA>().AddListener(new HookListener<CA> { Added = i => {
+                        if (armed2 && i != src.Index) {
+                            armed2 = false;
+                            atSave = w2.GetComponentCount(w2.GetEntity(i));
+                            var ms = new MemoryStream();
+                            s2.Save(w2, ms);
+                            w2.Clear();
+                            ms.Position = 0;
+                            s2.Load(w2, ms);
+                        }
+                    } });
+                    var copy = w2.CopyEntity(src);
+                    bool copiedAfter = w2.IsAlive(copy) && w2.GetComponentCount(copy) != atSave;
+
+                    var w3 = new World();
+                    var s3 = new WorldSerializer();
+                    var first = new HookWorldListener();
+                    var second = new HookWorldListener();
+                    bool armed3 = true;
+                    first.Added = (i, t) => {
+                        if (armed3) {
+                            armed3 = false;
+                            var ms = new MemoryStream();
+                            s3.Save(w3, ms);
+                            w3.Clear();
+                            ms.Position = 0;
+                            s3.Load(w3, ms);
+                        }
+                    };
+                    w3.AddEventListener(first);
+                    w3.AddEventListener(second);
+                    w3.CreateEntity(new CA { V = 1 });
+                    bool toldAfter = second.Log.Count > 0;
+
+                    var w4 = new World();
+                    var s4 = new WorldSerializer();
+                    var src4 = w4.CreateEntity(new CA { V = 1 });
+                    w4.Add(src4, new CAutoCopy { V = 2 });
+                    CAutoCopy.OnCopy = () => {
+                        CAutoCopy.OnCopy = null;
+                        var ms = new MemoryStream();
+                        s4.Save(w4, ms);
+                        w4.Clear();
+                        ms.Position = 0;
+                        s4.Load(w4, ms);
+                    };
+                    Entity copy4;
+                    try {
+                        copy4 = w4.CopyEntity(src4);
+                    } finally {
+                        CAutoCopy.OnCopy = null;
+                    }
+                    bool autoCopiedAfter = w4.IsAlive(copy4) && w4.Has<CAutoCopy>(copy4);
+                    return "createdAgain=" + B(createdAgain) + " | copiedAfter=" + B(copiedAfter) + " | toldAfter=" + B(toldAfter) + " | autoCopiedAfter=" + B(autoCopiedAfter);
                 });
         }
     }

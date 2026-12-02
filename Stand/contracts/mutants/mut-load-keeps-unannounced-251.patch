@@ -1,0 +1,20 @@
+Mutant: mut-load-keeps-unannounced-251
+Since: 2.5.1
+Version-note: World of 2.5.1 (records of the creations in progress kept exact, Clear and Load end the work in progress); mut-load-keeps-unannounced is the same mutant for 2.5.0
+Class: a rollback of a fix made after 2.4.0 (review of the listener dispatch of 2.5.0)
+Configs: rel, dbg
+Expect: known C-ROLLBACK-DESTROY found
+Expect: defect rollback:announced-entity-destroyed repro-verified
+Why: Clear and WorldSerializer.Load keep the records of the creations the world has not announced: the restored generations give the next entity in the slot of a CreateEntity that a listener made throw the recorded handle, and world listeners hear its OnEntityCreated and no OnEntityDestroyed
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -343,7 +343,6 @@
+                 frames[f].Generation = 0;
+                 frames[f].Last = -1;
+             }
+-            DropUnannounced();
+             _clears++;
+             _releases++;
+         }

@@ -1,0 +1,24 @@
+Mutant: mut-creation-announced-after-rollback-251
+Since: 2.5.1
+Version-note: rolls back a fix of 2.5.1; 2.5.0 has the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.5.0 (review of the 2.5.0 release)
+Configs: rel, dbg
+Expect: known C-ROLLBACK-IN-PROGRESS found
+Expect: defect rollback:ends-work-in-progress repro-verified
+Why: a CreateEntity begun without world listeners announces its entity when it ends although a listener rolled the world back: the restored entity the snapshot gave that handle gets a second OnEntityCreated
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -1594,9 +1594,8 @@
+             }
+             // A listener of the component may have subscribed the first world listener. A Clear or a
+             // snapshot restored since ended the creation: nothing is announced.
+-            if (EndUnannounced(outer, outerDepth)) {
+-                DispatchEntityCreated(entity);
+-            }
++            EndUnannounced(outer, outerDepth);
++            DispatchEntityCreated(entity);
+             return entity;
+         }
+ 

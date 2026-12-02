@@ -46,7 +46,7 @@ Unmanaged components are written bit-for-bit. A component that holds references 
 
 ## Events during Load
 
-`Load` (like [`Warmup`](./world-lifecycle.md#warmup)) fires no `IWorldEventListener` events and records nothing in the profiler; filter listeners and pool listeners do fire, since the components go through the normal `Add` path. Filters and groups fill normally.
+`Load` (like [`Warmup`](./world-lifecycle.md#warmup)) fires no `IWorldEventListener` events and records nothing in the profiler; filter listeners and pool listeners do fire, since the components go through the normal `Add` path. Filters and groups fill normally. Called by a listener in the middle of a `CreateEntity`, a `CopyEntity` or a change world listeners are being told of (a rollback inside a callback), `Load`, like `Clear`, ends them for the entities it removes: the restored entities, whose handles may be the same, get no event of them (see [World Events](./world-events.md#order-and-guarantees)).
 
 Listeners that are subscribed before `Load` therefore see a world that is still being restored, and may change it:
 

@@ -1,7 +1,8 @@
 Mutant: mut-unannounced-outer-restored
 Kind: bug
 Since: 2.5.0
-Version-note: rolls back a fix of the 2.5.0 work itself (the record of the creations a world has not announced is new in 2.5.0); 2.4.0 and older trees announce every destroy and have no such code
+Until: 2.5.0
+Version-note: rolls back a fix of the 2.5.0 work itself (the record of the creations a world has not announced is new in 2.5.0); 2.4.0 and older trees announce every destroy and have no such code; mut-unannounced-outer-restored-251 is the same mutant for 2.5.1
 Class: a rollback of a fix made after 2.4.0 (review of the listener dispatch of 2.5.0)
 Configs: rel, dbg
 Expect: known C-ROLLBACK-DESTROY found

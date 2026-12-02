@@ -1,7 +1,8 @@
 Mutant: mut-load-keeps-unannounced
 Kind: bug
 Since: 2.5.0
-Version-note: rolls back a fix of the 2.5.0 work itself (the record of the creations a world has not announced is new in 2.5.0); 2.4.0 and older trees announce every destroy and have no such code
+Until: 2.5.0
+Version-note: rolls back a fix of the 2.5.0 work itself (the record of the creations a world has not announced is new in 2.5.0); 2.4.0 and older trees announce every destroy and have no such code; 2.5.1 drops the records in Clear and Load (mut-load-keeps-unannounced-251)
 Class: a rollback of a fix made after 2.4.0 (review of the listener dispatch of 2.5.0)
 Configs: rel, dbg
 Expect: known C-ROLLBACK-DESTROY found

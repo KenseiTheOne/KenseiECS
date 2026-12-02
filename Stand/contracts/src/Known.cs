@@ -120,7 +120,24 @@ namespace Stand.Contracts {
                     : m.Diag.Review240 == null || !m.Diag.Review240.Any(p => p.Id == "rollback/announced-entity-destroyed" && (p.Status == "ok" || p.Status == "violated"))
                         ? "the probe of this finding did not run on this version" : null
             },
+            // Found on 2.5.0 (after the release): the probes CreationsInProgress of DiagnosticsReview240.
+            Probe251("C-CREATION-NEXTTICK", new[] { "rollback/next-tick-inside-creations", "creation/next-tick-keeps-unannounced" },
+                "A NextTick outside a runner or a SystemsRunner.Run that a listener calls inside a CreateEntity makes the world forget the entities still being created: a world listener subscribed since is told the destroy of such an entity, and after a rollback an announced entity with the handle of an outer creation's entity gets no OnEntityDestroyed"),
+            Probe251("C-CUT-WITH-LISTENERS", new[] { "creation/cut-with-world-listeners" },
+                "A CreateEntity that throws before its entity is announced, while world listeners are subscribed, leaves the entity unrecorded: its destroy is told to them before the next NextTick"),
+            Probe251("C-ROLLBACK-IN-PROGRESS", new[] { "rollback/ends-work-in-progress" },
+                "A rollback (Clear, Load) made by a listener lets the operations still running go on with the restored entities that got the same handles: a second OnEntityCreated, a change told for an entity that does not have it, components copied into a restored entity"),
         };
+
+        private static KnownDefect Probe251(string id, string[] probes, string title) {
+            return new KnownDefect {
+                Id = id, FoundIn = "2.5.0 (after the release)", Shows = "both", Title = title,
+                Match = f => f.Rule == "review-240" && probes.Any(p => Id(f).StartsWith(p.Replace('/', ':'), StringComparison.Ordinal)),
+                NotChecked = m => m.Diag == null ? "the diagnostics did not run"
+                    : m.Diag.Review240 == null || !m.Diag.Review240.Any(p => probes.Contains(p.Id) && (p.Status == "ok" || p.Status == "violated"))
+                        ? "the probes of this finding did not run on this version" : null
+            };
+        }
 
         private static KnownDefect Review(string id, string prefix, string title) {
             return new KnownDefect {

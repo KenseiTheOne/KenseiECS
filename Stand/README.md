@@ -301,7 +301,7 @@ random search and turns a bug found once into a deterministic check:
 | module | corpus | what is in it |
 |---|---|---|
 | fuzz-core | `Stand/fuzz-core/corpus/*.json` | shrunk scenarios (seed, layout, listeners, operations) with the family and rule that must fire, or the contract question that must be met; statuses `reproduces`, `passes` (fixed), `fails-differently`, `skipped`, `question-met` |
-| contracts | `src/Matrix.cs` (`Matrix.Curated`), `src/Known.cs`, `src/DiagnosticsReview240.cs` | curated cases and the known problems (G1-G5, WL1, C-LOAD, C-ADD-REJECT, C-FILTER-DESTROYED, RV1-RV7, C-ROLLBACK-DESTROY) with how to recognise them; the probes of the 2.4.0 review findings, each with the promise it rests on (`DiagClaims` in `src/Program.cs`) |
+| contracts | `src/Matrix.cs` (`Matrix.Curated`), `src/Known.cs`, `src/DiagnosticsReview240.cs` | curated cases and the known problems (G1-G5, WL1, C-LOAD, C-ADD-REJECT, C-FILTER-DESTROYED, RV1-RV7, C-ROLLBACK-DESTROY, C-CREATION-NEXTTICK, C-CUT-WITH-LISTENERS, C-ROLLBACK-IN-PROGRESS) with how to recognise them; the probes of the 2.4.0 review findings, each with the promise it rests on (`DiagClaims` in `src/Program.cs`) |
 | alloc | `Probe/Scenarios.*.cs`, `tools/repro.py`, `watchlist()` in `tools/analyze.py` | the measured scenarios, repro templates, canaries for A1-A5, A-PROFILER, A-FILTER-DENSE |
 | runner | `src/Scenarios.cs`, `src/CustomScenarios.cs`, `src/BootstrapScenarios.cs`, `src/Rules.cs` | targeted scenarios and rules linked to R1-R4, R-SHARED, R-DUPNAME |
 | generator | `src/GenStand/Catalog.cs`, `src/GenStand/KnownIssues.cs` | the layout catalog (runs in `--quick` too) and the recognition of GN1-GN8, NF1-NF13 |
@@ -402,13 +402,22 @@ well as the nested one. The review of that work found three places where an exce
 wrong; contracts has a probe and a rollback mutant for each (`mut-notify-held-after-throw`, `mut-serializer-shared-block`,
 `mut-unannounced-destroy-no-post`), and one more for the record of the creations not announced after a rollback
 (C-ROLLBACK-DESTROY: `mut-load-keeps-unannounced`, `mut-unannounced-outer-restored`), and alloc measures a `Save` and a `Load` (`snapshot.save`, `snapshot.load`) with a mutant that
-allocates the buffer on every call (`nov-snapshot-buffer-per-call-250`). Every module copies the tree into fresh files (new modification times) and gives its builds labels that
+allocates the buffer on every call (`nov-snapshot-buffer-per-call-250`). 2.5.1 keeps the records of the creations in progress exact
+and makes `Clear` and `Load` end the work in progress (`World.AbandonWorkInProgress`), which moved the lines of seven contracts
+mutants: `mut-clear-after-destroy-250`, `mut-load-keeps-unannounced`, `mut-notify-after-undo`, `mut-unannounced-outer-restored`,
+`nov-unsub-every-run-250` and `nov-unsub-nexttick-skips-250` stop at 2.5.0 (`Until: 2.5.0`) and `-251` twins take over;
+`mut-unannounced-destroy-no-post` stops at 2.5.0 without a twin (2.5.1 keeps no record a held creation is about, so the post
+it removes guards nothing a probe can reach). The findings on the 2.5.0 release (C-CREATION-NEXTTICK, C-CUT-WITH-LISTENERS,
+C-ROLLBACK-IN-PROGRESS) have probes in contracts (`DiagnosticsReview240.CreationsInProgress`) and six rollback mutants
+(`Since: 2.5.1`): `mut-forget-drops-creations-251`, `mut-cut-unrecorded-251`, `mut-rollback-keeps-notifications-251`,
+`mut-copy-after-rollback-251`, `mut-autocopy-after-rollback-251`, `mut-creation-announced-after-rollback-251`. Every module copies the tree into fresh files (new modification times) and gives its builds labels that
 name the tree, so a self-test never runs a binary built from another tree.
 
 Current sets: fuzz-core 27 (12 for 2.2.2 to 2.4.0, 13 for 2.5.0 and for 2.2.1; and 4 rollbacks of 2.2.1 fixes it lists as out of its
-scope: they live in code it does not exercise), contracts 51 (26 for 2.3.0, 2.3.1 and 2.4.0, 13 for 2.2.2; on 2.5.0 32 in release and 38 under KENSEI_DEBUG, among them
+scope: they live in code it does not exercise), contracts 63 (26 for 2.3.0, 2.3.1 and 2.4.0, 13 for 2.2.2; on 2.5.0 32 in release and 38 under KENSEI_DEBUG, among them
 8 `Since: 2.5.0` that roll back the fixes made after 2.4.0 for RV1-RV7 and apply to a tree whose CHANGELOG has them, and 5 that roll
-back the fixes made after the review of the 2.5.0 listener dispatch and snapshot buffer), alloc 9 (6 for
+back the fixes made after the review of the 2.5.0 listener dispatch and snapshot buffer; on 2.5.1 the 2.5.0 set with six `-251`
+twins and without `mut-unannounced-destroy-no-post`, and the six rollbacks of the 2.5.1 fixes), alloc 9 (6 for
 2.3.0, 4 for 2.2.2, 7 for 2.5.0), runner 76 (33 for 2.3.0, 2.3.1, 2.4.0 and 2.2.2, 31 for 2.5.0 in release and 32 under KENSEI_DEBUG, 43 for 2.2.1), generator 38 (12 for every version up to 2.4.0, 27 for 2.5.0: 20 are `Since: 2.5.0`, among them the seven that roll back the fixes of NF8 to NF13), unity 7 (6 for 2.2.2 and 2.3.0).
 Every fix listed in the 2.2.1 CHANGELOG is rolled back by a mutant: G1, G2, G3 and G5 in contracts, A1 in alloc, U1 and
 U-DEVDEFINE in unity; alloc also rolls back the test fix behind A5, contracts breaks the new `FirstGrowthAfterReserve`

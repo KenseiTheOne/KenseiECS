@@ -3,6 +3,18 @@
 All notable changes to this package are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.5.1] - 2026-12-03
+
+### Fixed
+
+- World listeners and the entities still being created. A `NextTick` outside a runner, or a `SystemsRunner.Run`, called by a listener in the middle of a `CreateEntity` or `CopyEntity` (one begun without world listeners) made the world forget every entity still being created, not only the ones an exception had left: a world listener subscribed since was told the destroy of such an entity, though it never got its `OnEntityCreated`. Followed by a rollback (`Clear`, then `WorldSerializer.Load`), a creation nested in another then put back the record of the outer one after the load, and an entity the snapshot gave that handle, announced like any other, got no `OnEntityDestroyed`. A creation now keeps its record while it runs and removes it when it ends, also when an exception leaves it; `NextTick` and the end of the outermost `Run` forget only the entities of creations an exception cut.
+- An entity whose `CreateEntity` threw before it was announced (a listener of its component threw) while world listeners were subscribed was not recorded: its destroy was told to them, although it never had an `OnEntityCreated`. It now gets neither until the next `NextTick` outside a runner or the end of the outermost `SystemsRunner.Run`, as without world listeners.
+- A rollback (`Clear`, then `WorldSerializer.Load`) made by a listener no longer lets the operations still running go on with the restored entity that the snapshot gave the same handle. A creation or copy in progress sent that entity a second `OnEntityCreated` (or one to a world listener that already counted it as restored); the world listeners not told yet of a change in progress were told of it for the restored entity (a component it was given without an event, a removal it never had); a `CopyEntity` went on copying the source's components into the restored copy; a copy that failed afterwards destroyed the restored entity that had its handle. The same held for an `AutoCopy`, which runs between reading the source's value and storing it: one that destroyed the copy, cleared the world or rolled it back still had its value stored, on the freed slot (in release the next entity created there found the component without an `Add`, and an `Add` of it threw "already has component"; under `KENSEI_DEBUG` `CopyEntity` threw) or on the restored entity that had the copy's handle. `Clear` and `Load` now end every notification, creation and copy in progress for the entities they remove: nothing more is told, announced, copied or destroyed for them. A world listener that throws in `OnEntityCreated` leaves the entity announced, as before: its destroy is told to every listener.
+
+### Documentation
+
+- World events: the entities a snapshot restores and the ones a listener creates during `Warmup` count as existing for world listeners, like entities that existed before a listener subscribed: they get no `OnEntityCreated`, and their destroy is told. An entity a listener destroys during `Warmup` gets no `OnEntityDestroyed`, as `Warmup` suppresses every world event of the call (unchanged; now written in world-events.md).
+
 ## [2.5.0] - 2026-12-02
 
 ### Behaviour changes

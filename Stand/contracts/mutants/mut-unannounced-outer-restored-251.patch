@@ -1,0 +1,21 @@
+Mutant: mut-unannounced-outer-restored-251
+Since: 2.5.1
+Version-note: World of 2.5.1 (records of the creations in progress kept exact, Clear and Load end the work in progress); mut-unannounced-outer-restored is the same mutant for 2.5.0
+Class: a rollback of a fix made after 2.4.0 (review of the listener dispatch of 2.5.0)
+Configs: rel, dbg
+Expect: known C-ROLLBACK-DESTROY found
+Expect: defect rollback:announced-entity-destroyed repro-verified
+Why: a CreateEntity nested in another puts back, when it returns, the record of the outer creation's entity although a listener inside it rolled the world back: the entity the snapshot then gives that handle is taken for the outer one, and world listeners hear its OnEntityCreated and no OnEntityDestroyed
+
+diff --git a/KenseiECS/Core/World.cs b/KenseiECS/Core/World.cs
+--- a/KenseiECS/Core/World.cs
++++ b/KenseiECS/Core/World.cs
+@@ -256,7 +256,7 @@
+         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         private bool EndUnannounced(Entity outer, int outerDepth) {
+             bool kept = _unannounced.Generation != 0;
+-            _unannounced = kept ? outer : default;
++            _unannounced = outer;
+             _unannouncedDepth = outerDepth;
+             return kept;
+         }

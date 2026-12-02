@@ -1,0 +1,21 @@
+Mutant: mut-autocopy-after-rollback-251
+Since: 2.5.1
+Version-note: rolls back a fix of 2.5.1; 2.5.0 has the problem itself, without the code this patch changes
+Class: a rollback of a fix made after 2.5.0 (review of the 2.5.0 release)
+Configs: rel, dbg
+Expect: known C-ROLLBACK-IN-PROGRESS found
+Expect: defect rollback:ends-work-in-progress repro-verified
+Why: a component's copy stores the value an AutoCopy returned although the AutoCopy destroyed the copy, cleared the world or rolled it back: the value lands on a freed slot or on the restored entity that now has the copy's handle
+
+diff --git a/KenseiECS/Core/ComponentPool.cs b/KenseiECS/Core/ComponentPool.cs
+--- a/KenseiECS/Core/ComponentPool.cs
++++ b/KenseiECS/Core/ComponentPool.cs
+@@ -1062,7 +1062,7 @@
+             int clears = world.Clears;
+             var copy = world.GetEntity(dstEntityIndex);
+             _autoCopy.AutoCopy(ref value);
+-            return world.Releases == releases || world.CopyTargetHolds(copy, clears);
++            return true;
+         }
+ 
+         // Unmanaged components are written as raw bytes; anything else needs a
